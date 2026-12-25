@@ -174,13 +174,13 @@ end
 function frame:ScanMailboxForAuctions()
     local numItems = GetInboxNumItems()
     for i = 1, numItems do
-        local _, _, sender, _, _, _, _, _, _, wasReturned = GetInboxHeaderInfo(i)
+        local _, _, sender, subject = GetInboxHeaderInfo(i)
         local invoiceType, itemName = GetInboxInvoiceInfo(i)
         local itemLink = GetInboxItemLink(i, 1)
         local itemID = itemLink and C_Item.GetItemInfoInstant(itemLink)
 
-        -- Expired/Canceled auction
-        if itemID and wasReturned and not invoiceType and sender and sender:find("Auction House") then
+        -- Expired/Canceled auction: sender is Auction House and invoiceType is nil (not sold/won)
+        if itemID and not invoiceType and sender and sender:find("Auction House") then
             local queue = StopLossDB.activeDeposits[itemID]
             if queue and #queue > 0 then
                 local lost = table.remove(queue, 1)
