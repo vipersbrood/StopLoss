@@ -1,0 +1,8 @@
+## Interface: 16001
+## Title: Stop Loss
+## Notes: Warns when relisting an item below Vendor Price + Lost Deposits
+## Author: Vipersbrood
+## Version: 0.1
+## SavedVariables: StopLossDB
+
+StopLoss.lua
