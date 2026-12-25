@@ -8,10 +8,12 @@ frame:RegisterEvent("MAIL_INBOX_UPDATE")
 frame:SetScript("OnEvent", function(self, event, arg1)
     if event == "ADDON_LOADED" and arg1 == addonName then
         StopLossDB = StopLossDB or {}
-        StopLossDB.activeDeposits = StopLossDB.activeDeposits or {} -- Queue of active deposits per itemID
-        StopLossDB.lostDeposits = StopLossDB.lostDeposits or {}     -- Cumulative lost copper per itemID
-        StopLossDB.itemNames = StopLossDB.itemNames or {}           -- Maps itemName -> itemID for instant sold lookup
+        StopLossDB.activeDeposits = StopLossDB.activeDeposits or {}
+        StopLossDB.lostDeposits = StopLossDB.lostDeposits or {}
+        StopLossDB.itemNames = StopLossDB.itemNames or {}
         self:SetupAuctionHooks()
+        self:SetupTooltipHook()
+        print("|cff00ff00[Stop Loss]|r Loaded. Type |cffffff00/stoploss|r for test commands.")
     elseif event == "MAIL_INBOX_UPDATE" then
         self:ScanMailboxForAuctions()
     end
@@ -27,6 +29,7 @@ local function RecordActiveDeposit(itemLocation, deposit)
         if itemName then
             StopLossDB.itemNames[itemName] = itemID
         end
+        print(string.format("|cff00ccff[Stop Loss]|r Tracked %s active deposit for %s.", C_CurrencyInfo.GetCoinTextureString(deposit), itemName or itemID))
     end
 end
 
@@ -53,17 +56,17 @@ function frame:ScanMailboxForAuctions()
         local itemLink = GetInboxItemLink(i, 1)
         local itemID = itemLink and C_Item.GetItemInfoInstant(itemLink)
 
-        -- Expired/Canceled auction: wasReturned is true, invoiceType is nil, sender is Auction House
+        -- Expired/Canceled auction
         if itemID and wasReturned and not invoiceType and sender and sender:find("Auction House") then
             local queue = StopLossDB.activeDeposits[itemID]
             if queue and #queue > 0 then
-                local lost = table.remove(queue, 1) -- Pop oldest active deposit
+                local lost = table.remove(queue, 1)
                 StopLossDB.lostDeposits[itemID] = (StopLossDB.lostDeposits[itemID] or 0) + lost
                 print(string.format("|cffff5555[Stop Loss]|r Logged %s lost deposit for %s.", C_CurrencyInfo.GetCoinTextureString(lost), itemLink))
             end
         end
 
-        -- Sold auction invoice -> Clear lost deposits for that item since you cashed out
+        -- Sold auction invoice
         if invoiceType == "seller" and itemName then
             local soldID = StopLossDB.itemNames[itemName]
             if not soldID then
@@ -82,23 +85,53 @@ function frame:ScanMailboxForAuctions()
     end
 end
 
--- 3. Namespace Function to Check Break-Even Floor (expects total buyout for the stack)
-function StopLoss:CheckFloor(itemID, totalProposedBuyout, quantity)
-    quantity = quantity or 1
-    local vendorPrice = select(11, C_Item.GetItemInfo(itemID)) or 0
-    local totalVendor = vendorPrice * quantity
-    local totalLost = StopLossDB.lostDeposits[itemID] or 0
-    local minBreakEven = totalVendor + totalLost
+-- 3. Add Break-Even Floor & Lost Deposits to Item Tooltips
+function frame:SetupTooltipHook()
+    if TooltipDataProcessor and Enum and Enum.TooltipDataType then
+        TooltipDataProcessor.AddTooltipPostCall(Enum.TooltipDataType.Item, function(tooltip, data)
+            local itemID = data and data.id
+            if not itemID then return end
 
-    if totalProposedBuyout < minBreakEven then
-        print(string.format(
-            "|cffff0000[Stop Loss WARNING]|r Listing (%s) is below break-even (%s = %s vendor + %s lost deposits)!",
-            C_CurrencyInfo.GetCoinTextureString(totalProposedBuyout),
-            C_CurrencyInfo.GetCoinTextureString(minBreakEven),
-            C_CurrencyInfo.GetCoinTextureString(totalVendor),
-            C_CurrencyInfo.GetCoinTextureString(totalLost)
-        ))
-        return false
+            local lost = StopLossDB.lostDeposits[itemID] or 0
+            local activeQueue = StopLossDB.activeDeposits[itemID]
+            local activeCount = activeQueue and #activeQueue or 0
+
+            if lost > 0 or activeCount > 0 then
+                local vendorPrice = select(11, C_Item.GetItemInfo(itemID)) or 0
+                local breakEven = math.ceil((vendorPrice + lost) / 0.95) -- Accounts for 5% AH cut
+
+                tooltip:AddLine(" ")
+                tooltip:AddLine("|cff00ccffStop Loss Tracker:|r")
+                if activeCount > 0 then
+                    tooltip:AddDoubleLine("Active Listings Tracked:", tostring(activeCount), 0.8, 0.8, 0.8, 1, 1, 1)
+                end
+                if lost > 0 then
+                    tooltip:AddDoubleLine("Lost Deposits:", C_CurrencyInfo.GetCoinTextureString(lost), 0.8, 0.8, 0.8, 1, 0.35, 0.35)
+                    tooltip:AddDoubleLine("Break-Even (incl. 5% cut):", C_CurrencyInfo.GetCoinTextureString(breakEven), 0.8, 0.8, 0.8, 1, 0.82, 0)
+                end
+            end
+        end)
     end
-    return true
+end
+
+-- 4. Slash Commands for Easy Testing (/stoploss)
+SLASH_STOPLOSS1 = "/stoploss"
+SlashCmdList["STOPLOSS"] = function(msg)
+    local cmd, arg = msg:match("^(%S*)%s*(.-)$")
+    cmd = cmd:lower()
+
+    if cmd == "reset" then
+        StopLossDB.activeDeposits = {}
+        StopLossDB.lostDeposits = {}
+        StopLossDB.itemNames = {}
+        print("|cff00ff00[Stop Loss]|r All tracked deposits cleared.")
+    elseif cmd == "test" then
+        -- Adds 50 silver fake lost deposit to Hearthstone (itemID 6948) so you can hover it in your bag
+        StopLossDB.lostDeposits[6948] = (StopLossDB.lostDeposits[6948] or 0) + 5000
+        print("|cff00ff00[Stop Loss]|r Added 50s test lost deposit to Hearthstone. Hover over your Hearthstone to check the tooltip!")
+    else
+        print("|cff00ccff[Stop Loss Commands]|r")
+        print("  |cffffff00/stoploss test|r - Adds a 50s test deposit loss to your Hearthstone to verify tooltips.")
+        print("  |cffffff00/stoploss reset|r - Clears all saved active and lost deposit data.")
+    end
 end
