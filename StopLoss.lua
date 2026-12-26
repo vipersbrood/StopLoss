@@ -8,35 +8,22 @@ frame:RegisterEvent("AUCTION_HOUSE_SHOW")
 local bypassWarning = false
 local pendingPostButton = nil
 
--- Helper to get the active AH keep rate (85% for Neutral AH, 95% for Faction AH)
-local function GetAuctionHouseKeepRate()
+-- Helper to detect whether we are interacting with a Neutral or Faction Auctioneer
+local function GetAuctionHouseType()
     local faction = UnitFactionGroup("npc")
     if not faction or faction == "Neutral" then
+        return "neutral"
+    end
+    return "faction"
+end
+
+-- Helper to get the active AH keep rate (85% for Neutral AH, 95% for Faction AH)
+local function GetAuctionHouseKeepRate()
+    if GetAuctionHouseType() == "neutral" then
         return 0.85 -- 15% Neutral AH cut (Booty Bay, Gadgetzan, Everlook)
     end
     return 0.95 -- 5% Faction AH cut
 end
--- 1. Define the Center-Screen Confirmation Pop-Up
-StaticPopupDialogs["STOPLOSS_CONFIRM_POST"] = {
-    text = "%s",
-    button1 = "Post Anyway",
-    button2 = "Cancel",
-    OnAccept = function()
-        if pendingPostButton then
-            bypassWarning = true
-            pendingPostButton:Click()
-            bypassWarning = false
-            pendingPostButton = nil
-        end
-    end,
-    OnCancel = function()
-        pendingPostButton = nil
-    end,
-    timeout = 0,
-    whileDead = true,
-    hideOnEscape = true,
-    preferredIndex = 3,
-}
 
 -- 1. Define the Center-Screen Confirmation Pop-Up
 StaticPopupDialogs["STOPLOSS_CONFIRM_POST"] = {
@@ -59,6 +46,16 @@ StaticPopupDialogs["STOPLOSS_CONFIRM_POST"] = {
     hideOnEscape = true,
     preferredIndex = 3,
 }
+
+-- Helper to ensure an item's active deposit entry has separate faction & neutral queues
+local function EnsureItemQueues(itemID)
+    local entry = StopLossDB.activeDeposits[itemID]
+    if type(entry) ~= "table" or not entry.faction or not entry.neutral then
+        StopLossDB.activeDeposits[itemID] = { faction = {}, neutral = {} }
+    end
+    return StopLossDB.activeDeposits[itemID]
+end
+
 -- Initialize SavedVariables & Events
 frame:SetScript("OnEvent", function(self, event, arg1)
     if event == "ADDON_LOADED" and arg1 == addonName then
@@ -76,19 +73,22 @@ frame:SetScript("OnEvent", function(self, event, arg1)
     end
 end)
 
--- Helper to record an active deposit into a FIFO queue
+-- Helper to record an active deposit into the matching AH FIFO queue
 local function RecordActiveDeposit(itemLocation, deposit)
     local itemID = C_Item.GetItemID(itemLocation)
     local itemName = C_Item.GetItemName(itemLocation)
     if itemID and deposit and deposit > 0 then
-        StopLossDB.activeDeposits[itemID] = StopLossDB.activeDeposits[itemID] or {}
-        table.insert(StopLossDB.activeDeposits[itemID], deposit)
+        local ahType = GetAuctionHouseType()
+        local queues = EnsureItemQueues(itemID)
+        table.insert(queues[ahType], deposit)
         if itemName then
             StopLossDB.itemNames[itemName] = itemID
         end
-        print(string.format("|cff00ccff[Stop Loss]|r Tracked %s active deposit for %s.", C_CurrencyInfo.GetCoinTextureString(deposit), itemName or itemID))
+        local label = (ahType == "neutral") and "Neutral AH" or "Faction AH"
+        print(string.format("|cff00ccff[Stop Loss]|r Tracked %s active deposit (%s) for %s.", C_CurrencyInfo.GetCoinTextureString(deposit), label, itemName or itemID))
     end
 end
+
 -- 2. Hook into Modern Auction House Posting APIs
 function frame:SetupAuctionHooks()
     hooksecurefunc(C_AuctionHouse, "PostItem", function(itemLocation, duration, quantity, bid, buyout)
@@ -167,46 +167,145 @@ function frame:HookSellFrames()
 
     WrapPostButton(AuctionHouseFrame.ItemSellFrame, false)
     WrapPostButton(AuctionHouseFrame.CommoditiesSellFrame, true)
+        local function AttachResetButton(sellFrame)
+        if not sellFrame or sellFrame.StopLossResetBtn then return end
+
+        local btn = CreateFrame("Button", nil, sellFrame, "UIPanelButtonTemplate")
+        btn:SetSize(120, 22)
+        btn:SetText("Reset Stop Loss")
+        if sellFrame.PostButton then
+            btn:SetPoint("TOP", sellFrame.PostButton, "BOTTOM", 0, -6)
+        else
+            btn:SetPoint("BOTTOMLEFT", sellFrame, "BOTTOMLEFT", 12, 8)
+        end
+        btn:Hide()
+
+        btn:SetScript("OnClick", function()
+            local itemLocation = sellFrame:GetItem()
+            if itemLocation and itemLocation:IsValid() then
+                local itemID = C_Item.GetItemID(itemLocation)
+                local itemLink = C_Item.GetItemLink(itemLocation) or C_Item.GetItemName(itemLocation) or tostring(itemID)
+                if itemID then
+                    StopLossDB.activeDeposits[itemID] = nil
+                    StopLossDB.lostDeposits[itemID] = nil
+                    print(string.format("|cff00ff00[Stop Loss]|r Reset tracked deposits for %s.", itemLink))
+                    btn:Hide()
+                end
+            end
+        end)
+
+        -- Show button only when the slotted item actually has tracked data
+        hooksecurefunc(sellFrame, "SetItem", function(_, itemLocation)
+            if itemLocation and itemLocation:IsValid() then
+                local itemID = C_Item.GetItemID(itemLocation)
+                local hasLost = itemID and (StopLossDB.lostDeposits[itemID] or 0) > 0
+                local entry = itemID and StopLossDB.activeDeposits[itemID]
+                local hasActive = type(entry) == "table" and ((entry.faction and #entry.faction > 0) or (entry.neutral and #entry.neutral > 0))
+                if hasLost or hasActive then
+                    btn:Show()
+                    return
+                end
+            end
+            btn:Hide()
+        end)
+                sellFrame:HookScript("OnShow", function()
+            local itemLocation = sellFrame:GetItem()
+            if itemLocation and itemLocation:IsValid() then
+                local itemID = C_Item.GetItemID(itemLocation)
+                local hasLost = itemID and (StopLossDB.lostDeposits[itemID] or 0) > 0
+                local entry = itemID and StopLossDB.activeDeposits[itemID]
+                local hasActive = type(entry) == "table" and ((entry.faction and #entry.faction > 0) or (entry.neutral and #entry.neutral > 0))
+                btn:SetShown(hasLost or hasActive)
+            else
+                btn:Hide()
+            end
+        end)
+
+
+        sellFrame.StopLossResetBtn = btn
+    end
+
+    AttachResetButton(AuctionHouseFrame.ItemSellFrame)
+    AttachResetButton(AuctionHouseFrame.CommoditiesSellFrame)
+
     self.sellFramesHooked = true
 end
+
+-- Track count of identical mail signatures processed so concurrent identical auctions never collide
+local processedCounts = {}
 
 -- 4. Scan Mailbox for Expired vs. Sold Auctions
 function frame:ScanMailboxForAuctions()
     local numItems = GetInboxNumItems()
+    if numItems == 0 then
+        wipe(processedCounts)
+        return
+    end
+
+    local seenThisScan = {}
+
     for i = 1, numItems do
-        local _, _, sender, subject = GetInboxHeaderInfo(i)
+        local _, _, sender, subject, money, _, daysLeft = GetInboxHeaderInfo(i)
         local invoiceType, itemName = GetInboxInvoiceInfo(i)
         local itemLink = GetInboxItemLink(i, 1)
         local itemID = itemLink and C_Item.GetItemInfoInstant(itemLink)
 
-        -- Expired/Canceled auction: sender is Auction House and invoiceType is nil (not sold/won)
-        if itemID and not invoiceType and sender and sender:find("Auction House") then
-            local queue = StopLossDB.activeDeposits[itemID]
-            if queue and #queue > 0 then
-                local lost = table.remove(queue, 1)
-                StopLossDB.lostDeposits[itemID] = (StopLossDB.lostDeposits[itemID] or 0) + lost
-                print(string.format("|cffff5555[Stop Loss]|r Logged %s lost deposit for %s.", C_CurrencyInfo.GetCoinTextureString(lost), itemLink))
-            end
-        end
+        if sender and sender:find("Auction House") then
+            local ahType = sender:find("Blackwater") and "neutral" or "faction"
+            local mailKey = string.format("%s|%s|%s|%.3f|%s", sender, tostring(subject), tostring(itemID or itemName), daysLeft or 0, tostring(money or 0))
 
-        -- Sold auction invoice
-        if invoiceType == "seller" and itemName then
-            local soldID = StopLossDB.itemNames[itemName]
-            if not soldID then
-                local _, soldLink = C_Item.GetItemInfo(itemName)
-                soldID = soldLink and C_Item.GetItemInfoInstant(soldLink)
-            end
-            if soldID then
-                if StopLossDB.activeDeposits[soldID] and #StopLossDB.activeDeposits[soldID] > 0 then
-                    table.remove(StopLossDB.activeDeposits[soldID], 1)
+            seenThisScan[mailKey] = (seenThisScan[mailKey] or 0) + 1
+            local alreadyProcessed = processedCounts[mailKey] or 0
+
+            if seenThisScan[mailKey] > alreadyProcessed then
+                -- Expired/Canceled auction
+                if itemID and not invoiceType then
+                    local queues = EnsureItemQueues(itemID)
+                    local queue = queues[ahType]
+                    if queue and #queue > 0 then
+                        processedCounts[mailKey] = alreadyProcessed + 1
+                        local lost = table.remove(queue, 1)
+                        StopLossDB.lostDeposits[itemID] = (StopLossDB.lostDeposits[itemID] or 0) + lost
+                        local label = (ahType == "neutral") and "Neutral AH" or "Faction AH"
+                        print(string.format("|cffff5555[Stop Loss]|r Logged %s lost deposit (%s) for %s.", C_CurrencyInfo.GetCoinTextureString(lost), label, itemLink))
+                    end
                 end
-                if (StopLossDB.lostDeposits[soldID] or 0) > 0 then
-                    StopLossDB.lostDeposits[soldID] = 0
+
+                -- Sold auction invoice
+                if invoiceType == "seller" and itemName then
+                    local soldID = StopLossDB.itemNames[itemName]
+                    if not soldID then
+                        local _, soldLink = C_Item.GetItemInfo(itemName)
+                        soldID = soldLink and C_Item.GetItemInfoInstant(soldLink)
+                    end
+                    if soldID then
+                        processedCounts[mailKey] = alreadyProcessed + 1
+                        local queues = EnsureItemQueues(soldID)
+                        local queue = queues[ahType]
+                        if queue and #queue > 0 then
+                            table.remove(queue, 1)
+                        end
+                        if (StopLossDB.lostDeposits[soldID] or 0) > 0 then
+                            StopLossDB.lostDeposits[soldID] = 0
+                            print(string.format("|cff00ff00[Stop Loss]|r Sold %s — cleared tracked lost deposits.", itemName))
+                        end
+                    end
                 end
             end
         end
     end
+
+    -- Sync processedCounts down if mails were looted/deleted so future identical arrivals still count
+    for key, count in pairs(processedCounts) do
+        local current = seenThisScan[key] or 0
+        if current == 0 then
+            processedCounts[key] = nil
+        elseif current < count then
+            processedCounts[key] = current
+        end
+    end
 end
+
 
 -- Helper to detect hovered bag stack count
 local function GetHoveredStackCount(tooltip)
@@ -232,10 +331,12 @@ function frame:SetupTooltipHook()
             if not itemID then return end
 
             local lost = StopLossDB.lostDeposits[itemID] or 0
-            local activeQueue = StopLossDB.activeDeposits[itemID]
-            local activeCount = activeQueue and #activeQueue or 0
+            local entry = StopLossDB.activeDeposits[itemID]
+            local factionCount = (type(entry) == "table" and entry.faction) and #entry.faction or 0
+            local neutralCount = (type(entry) == "table" and entry.neutral) and #entry.neutral or 0
+            local totalActive = factionCount + neutralCount
 
-            if lost > 0 or activeCount > 0 then
+            if lost > 0 or totalActive > 0 then
                 local stackCount = GetHoveredStackCount(tooltip)
                 local vendorPrice = select(11, C_Item.GetItemInfo(itemID)) or 0
                 local totalVendor = vendorPrice * stackCount
@@ -248,8 +349,11 @@ function frame:SetupTooltipHook()
                 else
                     tooltip:AddLine("|cff00ccffStop Loss Tracker:|r")
                 end
-                if activeCount > 0 then
-                    tooltip:AddDoubleLine("Active Listings Tracked:", tostring(activeCount), 0.8, 0.8, 0.8, 1, 1, 1)
+                if factionCount > 0 then
+                    tooltip:AddDoubleLine("Active Faction Listings:", tostring(factionCount), 0.8, 0.8, 0.8, 1, 1, 1)
+                end
+                if neutralCount > 0 then
+                    tooltip:AddDoubleLine("Active Neutral Listings:", tostring(neutralCount), 0.8, 0.8, 0.8, 1, 1, 1)
                 end
                 if lost > 0 then
                     tooltip:AddDoubleLine("Lost Deposits:", C_CurrencyInfo.GetCoinTextureString(lost), 0.8, 0.8, 0.8, 1, 0.35, 0.35)
@@ -260,22 +364,36 @@ function frame:SetupTooltipHook()
         end)
     end
 end
--- 6. Slash Commands for Easy Testing (/stoploss)
+
+-- 6. Slash Commands for Easy Testing & Item Reset (/stoploss)
 SLASH_STOPLOSS1 = "/stoploss"
 SlashCmdList["STOPLOSS"] = function(msg)
-    local cmd = msg:match("^(%S*)"):lower()
+    local cmd, arg = msg:match("^(%S*)%s*(.-)$")
+    cmd = cmd:lower()
 
     if cmd == "reset" then
-        StopLossDB.activeDeposits = {}
-        StopLossDB.lostDeposits = {}
-        StopLossDB.itemNames = {}
-        print("|cff00ff00[Stop Loss]|r All tracked deposits cleared.")
+        if arg and arg ~= "" then
+            local itemID = C_Item.GetItemInfoInstant(arg)
+            if itemID then
+                StopLossDB.activeDeposits[itemID] = nil
+                StopLossDB.lostDeposits[itemID] = nil
+                print(string.format("|cff00ff00[Stop Loss]|r Reset tracked deposits for %s.", arg))
+            else
+                print("|cffff5555[Stop Loss]|r Could not identify that item. Shift-click an item link after |cffffff00/stoploss reset|r.")
+            end
+        else
+            StopLossDB.activeDeposits = {}
+            StopLossDB.lostDeposits = {}
+            StopLossDB.itemNames = {}
+            print("|cff00ff00[Stop Loss]|r All tracked deposits cleared.")
+        end
     elseif cmd == "test" then
         StopLossDB.lostDeposits[6948] = (StopLossDB.lostDeposits[6948] or 0) + 5000
         print("|cff00ff00[Stop Loss]|r Added 50s test lost deposit to Hearthstone. Hover over your Hearthstone to check the tooltip!")
     else
         print("|cff00ccff[Stop Loss Commands]|r")
-        print("  |cffffff00/stoploss test|r - Adds a 50s test deposit loss to your Hearthstone to verify tooltips.")
-        print("  |cffffff00/stoploss reset|r - Clears all saved active and lost deposit data.")
+        print("  |cffffff00/stoploss test|r - Adds a 50s test deposit loss to your Hearthstone.")
+        print("  |cffffff00/stoploss reset [Item Link]|r - Clears tracked deposits for a specific item.")
+        print("  |cffffff00/stoploss reset|r - Clears ALL saved deposit data.")
     end
 end
