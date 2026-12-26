@@ -46,6 +46,59 @@ StaticPopupDialogs["STOPLOSS_CONFIRM_POST"] = {
     hideOnEscape = true,
     preferredIndex = 3,
 }
+-- Helper to execute the actual database wipe once confirmed
+local function PerformStopLossReset(itemID, itemLabel, resetBtn)
+    if itemID then
+        StopLossDB.activeDeposits[itemID] = nil
+        StopLossDB.lostDeposits[itemID] = nil
+        print(string.format("|cff00ff00[Stop Loss]|r Reset tracked deposits for %s.", itemLabel or tostring(itemID)))
+        if resetBtn then
+            resetBtn:Hide()
+        end
+    else
+        StopLossDB.activeDeposits = {}
+        StopLossDB.lostDeposits = {}
+        StopLossDB.itemNames = {}
+        print("|cff00ff00[Stop Loss]|r All tracked deposits cleared.")
+    end
+end
+
+-- Confirmation Pop-Up for Resetting Single Items or All Data
+StaticPopupDialogs["STOPLOSS_CONFIRM_RESET"] = {
+    text = "%s",
+    button1 = "Reset",
+    button2 = "Cancel",
+    OnAccept = function(self, data)
+        if data then
+            PerformStopLossReset(data.itemID, data.label, data.button)
+        end
+    end,
+    timeout = 0,
+    whileDead = true,
+    hideOnEscape = true,
+    preferredIndex = 3,
+}
+
+-- Helper to trigger the Reset Confirmation Pop-Up
+local function PromptStopLossReset(itemID, itemLabel, resetBtn)
+    local promptText
+    if itemID then
+        local lost = StopLossDB.lostDeposits[itemID] or 0
+        promptText = string.format(
+            "|cffffcc00Reset Stop Loss?|r\n\nClear tracked deposits for %s?\n(Currently %s in lost deposits)",
+            itemLabel or tostring(itemID),
+            C_CurrencyInfo.GetCoinTextureString(lost)
+        )
+    else
+        promptText = "|cffff5555Reset ALL Stop Loss Data?|r\n\nThis will permanently wipe tracked active and lost deposits for EVERY item."
+    end
+
+    StaticPopup_Show("STOPLOSS_CONFIRM_RESET", promptText, nil, {
+        itemID = itemID,
+        label = itemLabel,
+        button = resetBtn,
+    })
+end
 
 -- Helper to ensure an item's active deposit entry has separate faction & neutral queues
 local function EnsureItemQueues(itemID)
@@ -199,10 +252,7 @@ function frame:HookSellFrames()
                 local itemID = C_Item.GetItemID(itemLocation)
                 local itemLink = C_Item.GetItemLink(itemLocation) or C_Item.GetItemName(itemLocation) or tostring(itemID)
                 if itemID then
-                    StopLossDB.activeDeposits[itemID] = nil
-                    StopLossDB.lostDeposits[itemID] = nil
-                    print(string.format("|cff00ff00[Stop Loss]|r Reset tracked deposits for %s.", itemLink))
-                    btn:Hide()
+                    PromptStopLossReset(itemID, itemLink, btn)
                 end
             end
         end)
@@ -263,10 +313,7 @@ function frame:HookSellFrames()
         btn:SetScript("OnClick", function()
             local itemID, itemLabel = GetAuctionatorItemID()
             if itemID then
-                StopLossDB.activeDeposits[itemID] = nil
-                StopLossDB.lostDeposits[itemID] = nil
-                print(string.format("|cff00ff00[Stop Loss]|r Reset tracked deposits for %s.", itemLabel or tostring(itemID)))
-                btn:Hide()
+                PromptStopLossReset(itemID, itemLabel, btn)
             end
         end)
 
@@ -440,17 +487,12 @@ SlashCmdList["STOPLOSS"] = function(msg)
         if arg and arg ~= "" then
             local itemID = C_Item.GetItemInfoInstant(arg)
             if itemID then
-                StopLossDB.activeDeposits[itemID] = nil
-                StopLossDB.lostDeposits[itemID] = nil
-                print(string.format("|cff00ff00[Stop Loss]|r Reset tracked deposits for %s.", arg))
+                PromptStopLossReset(itemID, arg, nil)
             else
                 print("|cffff5555[Stop Loss]|r Could not identify that item. Shift-click an item link after |cffffff00/stoploss reset|r.")
             end
         else
-            StopLossDB.activeDeposits = {}
-            StopLossDB.lostDeposits = {}
-            StopLossDB.itemNames = {}
-            print("|cff00ff00[Stop Loss]|r All tracked deposits cleared.")
+            PromptStopLossReset(nil, nil, nil)
         end
     elseif cmd == "test" then
         StopLossDB.lostDeposits[6948] = (StopLossDB.lostDeposits[6948] or 0) + 5000
