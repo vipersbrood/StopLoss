@@ -1,9 +1,9 @@
 ## Interface: 16001
 ## Title: Stop Loss
-## Notes: Warns when relisting an item below Vendor Price + Lost Deposits
-## Author: Vipersbrood
-## Version: 0.1
-## SavedVariables: StopLossDB
+## Notes: Tracks lost deposits from failed auctions and warns before relisting below break-even (Vendor + Lost Deposits + AH Cut).
+## Author: vipersbrood
+## Version: 0.1.0
 ## OptionalDeps: Auctionator
+## SavedVariables: StopLossDB
 
 StopLoss.lua
