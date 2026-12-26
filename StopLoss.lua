@@ -227,13 +227,24 @@ function frame:HookSellFrames()
         local saleFrame = sellingFrame and sellingFrame.SaleItemFrame
         if not saleFrame or saleFrame.StopLossResetBtn then return end
 
-        local function GetAuctionatorItemLocation()
-            if saleFrame.itemInfo and saleFrame.itemInfo.itemLocation then
-                return saleFrame.itemInfo.itemLocation
-            elseif saleFrame.selectedItem and saleFrame.selectedItem.itemLocation then
-                return saleFrame.selectedItem.itemLocation
+        local function GetAuctionatorItemID()
+            local loc = (saleFrame.itemInfo and saleFrame.itemInfo.itemLocation)
+                or (saleFrame.selectedItem and saleFrame.selectedItem.itemLocation)
+            if loc and loc:IsValid() then
+                return C_Item.GetItemID(loc), C_Item.GetItemLink(loc)
             end
-            return nil
+            -- Fallback: check Auctionator's item icon link or title text
+            local link = saleFrame.Icon and saleFrame.Icon.itemLink
+            if link then
+                return C_Item.GetItemInfoInstant(link), link
+            end
+            local titleText = saleFrame.TitleArea and saleFrame.TitleArea.Text and saleFrame.TitleArea.Text:GetText()
+            if titleText and titleText ~= "" then
+                local cleanName = titleText:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
+                local id = StopLossDB.itemNames[cleanName] or C_Item.GetItemInfoInstant(cleanName)
+                if id then return id, cleanName end
+            end
+            return nil, nil
         end
 
         local btn = CreateFrame("Button", nil, saleFrame, "UIPanelButtonTemplate")
@@ -241,31 +252,28 @@ function frame:HookSellFrames()
         btn:SetText("Reset Stop Loss")
         btn:SetFrameLevel(saleFrame:GetFrameLevel() + 10)
         btn:EnableMouse(true)
-        if saleFrame.PostButton then
-            btn:SetPoint("TOP", saleFrame.PostButton, "BOTTOM", 0, -6)
+        if saleFrame.Duration then
+            btn:SetPoint("BOTTOMLEFT", saleFrame.Duration, "TOPLEFT", 0, 16)
+        elseif saleFrame.PostButton then
+            btn:SetPoint("BOTTOMLEFT", saleFrame.PostButton, "TOPLEFT", 0, 38)
         else
-            btn:SetPoint("BOTTOMLEFT", saleFrame, "BOTTOMLEFT", 12, 8)
+            btn:SetPoint("TOP", saleFrame, "TOP", 45, -18)
         end
-        btn:Hide()
 
         btn:SetScript("OnClick", function()
-            local itemLocation = GetAuctionatorItemLocation()
-            if itemLocation and itemLocation:IsValid() then
-                local itemID = C_Item.GetItemID(itemLocation)
-                local itemLink = C_Item.GetItemLink(itemLocation) or C_Item.GetItemName(itemLocation) or tostring(itemID)
-                if itemID then
-                    StopLossDB.activeDeposits[itemID] = nil
-                    StopLossDB.lostDeposits[itemID] = nil
-                    print(string.format("|cff00ff00[Stop Loss]|r Reset tracked deposits for %s.", itemLink))
-                    btn:Hide()
-                end
+            local itemID, itemLabel = GetAuctionatorItemID()
+            if itemID then
+                StopLossDB.activeDeposits[itemID] = nil
+                StopLossDB.lostDeposits[itemID] = nil
+                print(string.format("|cff00ff00[Stop Loss]|r Reset tracked deposits for %s.", itemLabel or tostring(itemID)))
+                btn:Hide()
             end
         end)
 
         -- Sync visibility whenever Auctionator's SaleItemFrame updates
         saleFrame:HookScript("OnUpdate", function()
-            local itemLocation = GetAuctionatorItemLocation()
-            if itemLocation and itemLocation:IsValid() and HasTrackedData(C_Item.GetItemID(itemLocation)) then
+            local itemID = GetAuctionatorItemID()
+            if itemID and HasTrackedData(itemID) then
                 if not btn:IsShown() then btn:Show() end
             else
                 if btn:IsShown() then btn:Hide() end
@@ -275,11 +283,13 @@ function frame:HookSellFrames()
         saleFrame.StopLossResetBtn = btn
     end
 
-    AttachAuctionatorResetButton()
-    -- Also retry briefly on Auctionator tab click in case Auctionator initializes its frames lazily
+    -- Defer by 1 frame so Auctionator finishes constructing its Selling UI first
+    C_Timer.After(0, AttachAuctionatorResetButton)
     local sellingTab = _G["AuctionatorSellingTab"]
     if sellingTab then
-    sellingTab:HookScript("OnClick", AttachAuctionatorResetButton)
+        sellingTab:HookScript("OnClick", function()
+            C_Timer.After(0, AttachAuctionatorResetButton)
+        end)
     end
 
     self.sellFramesHooked = true
