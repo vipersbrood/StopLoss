@@ -103,7 +103,7 @@ function frame:SetupAuctionHooks()
     end)
 end
 
--- 3. Intercept the Auction House "Create Auction" Buttons
+-- 3. Intercept the Auction House "Create Auction" Buttons & Attach Reset Buttons
 function frame:HookSellFrames()
     if self.sellFramesHooked or not AuctionHouseFrame then return end
 
@@ -167,12 +167,25 @@ function frame:HookSellFrames()
 
     WrapPostButton(AuctionHouseFrame.ItemSellFrame, false)
     WrapPostButton(AuctionHouseFrame.CommoditiesSellFrame, true)
-        local function AttachResetButton(sellFrame)
+
+    -- Shared helper to check if an itemID has tracked data
+    local function HasTrackedData(itemID)
+        if not itemID then return false end
+        local hasLost = (StopLossDB.lostDeposits[itemID] or 0) > 0
+        local entry = StopLossDB.activeDeposits[itemID]
+        local hasActive = type(entry) == "table" and ((entry.faction and #entry.faction > 0) or (entry.neutral and #entry.neutral > 0))
+        return hasLost or hasActive
+    end
+
+    -- 3a. Attach Reset Button to Blizzard Default Sell Frames
+    local function AttachResetButton(sellFrame)
         if not sellFrame or sellFrame.StopLossResetBtn then return end
 
         local btn = CreateFrame("Button", nil, sellFrame, "UIPanelButtonTemplate")
         btn:SetSize(120, 22)
         btn:SetText("Reset Stop Loss")
+        btn:SetFrameLevel(sellFrame:GetFrameLevel() + 10)
+        btn:EnableMouse(true)
         if sellFrame.PostButton then
             btn:SetPoint("TOP", sellFrame.PostButton, "BOTTOM", 0, -6)
         else
@@ -194,33 +207,13 @@ function frame:HookSellFrames()
             end
         end)
 
-        -- Show button only when the slotted item actually has tracked data
         hooksecurefunc(sellFrame, "SetItem", function(_, itemLocation)
-            if itemLocation and itemLocation:IsValid() then
-                local itemID = C_Item.GetItemID(itemLocation)
-                local hasLost = itemID and (StopLossDB.lostDeposits[itemID] or 0) > 0
-                local entry = itemID and StopLossDB.activeDeposits[itemID]
-                local hasActive = type(entry) == "table" and ((entry.faction and #entry.faction > 0) or (entry.neutral and #entry.neutral > 0))
-                if hasLost or hasActive then
-                    btn:Show()
-                    return
-                end
-            end
-            btn:Hide()
-        end)
-                sellFrame:HookScript("OnShow", function()
-            local itemLocation = sellFrame:GetItem()
-            if itemLocation and itemLocation:IsValid() then
-                local itemID = C_Item.GetItemID(itemLocation)
-                local hasLost = itemID and (StopLossDB.lostDeposits[itemID] or 0) > 0
-                local entry = itemID and StopLossDB.activeDeposits[itemID]
-                local hasActive = type(entry) == "table" and ((entry.faction and #entry.faction > 0) or (entry.neutral and #entry.neutral > 0))
-                btn:SetShown(hasLost or hasActive)
+            if itemLocation and itemLocation:IsValid() and HasTrackedData(C_Item.GetItemID(itemLocation)) then
+                btn:Show()
             else
                 btn:Hide()
             end
         end)
-
 
         sellFrame.StopLossResetBtn = btn
     end
@@ -228,8 +221,70 @@ function frame:HookSellFrames()
     AttachResetButton(AuctionHouseFrame.ItemSellFrame)
     AttachResetButton(AuctionHouseFrame.CommoditiesSellFrame)
 
+    -- 3b. Attach Reset Button to Auctionator's Selling Tab (if installed)
+    local function AttachAuctionatorResetButton()
+        local sellingFrame = _G["AuctionatorSellingFrame"]
+        local saleFrame = sellingFrame and sellingFrame.SaleItemFrame
+        if not saleFrame or saleFrame.StopLossResetBtn then return end
+
+        local function GetAuctionatorItemLocation()
+            if saleFrame.itemInfo and saleFrame.itemInfo.itemLocation then
+                return saleFrame.itemInfo.itemLocation
+            elseif saleFrame.selectedItem and saleFrame.selectedItem.itemLocation then
+                return saleFrame.selectedItem.itemLocation
+            end
+            return nil
+        end
+
+        local btn = CreateFrame("Button", nil, saleFrame, "UIPanelButtonTemplate")
+        btn:SetSize(120, 22)
+        btn:SetText("Reset Stop Loss")
+        btn:SetFrameLevel(saleFrame:GetFrameLevel() + 10)
+        btn:EnableMouse(true)
+        if saleFrame.PostButton then
+            btn:SetPoint("TOP", saleFrame.PostButton, "BOTTOM", 0, -6)
+        else
+            btn:SetPoint("BOTTOMLEFT", saleFrame, "BOTTOMLEFT", 12, 8)
+        end
+        btn:Hide()
+
+        btn:SetScript("OnClick", function()
+            local itemLocation = GetAuctionatorItemLocation()
+            if itemLocation and itemLocation:IsValid() then
+                local itemID = C_Item.GetItemID(itemLocation)
+                local itemLink = C_Item.GetItemLink(itemLocation) or C_Item.GetItemName(itemLocation) or tostring(itemID)
+                if itemID then
+                    StopLossDB.activeDeposits[itemID] = nil
+                    StopLossDB.lostDeposits[itemID] = nil
+                    print(string.format("|cff00ff00[Stop Loss]|r Reset tracked deposits for %s.", itemLink))
+                    btn:Hide()
+                end
+            end
+        end)
+
+        -- Sync visibility whenever Auctionator's SaleItemFrame updates
+        saleFrame:HookScript("OnUpdate", function()
+            local itemLocation = GetAuctionatorItemLocation()
+            if itemLocation and itemLocation:IsValid() and HasTrackedData(C_Item.GetItemID(itemLocation)) then
+                if not btn:IsShown() then btn:Show() end
+            else
+                if btn:IsShown() then btn:Hide() end
+            end
+        end)
+
+        saleFrame.StopLossResetBtn = btn
+    end
+
+    AttachAuctionatorResetButton()
+    -- Also retry briefly on Auctionator tab click in case Auctionator initializes its frames lazily
+    local sellingTab = _G["AuctionatorSellingTab"]
+    if sellingTab then
+    sellingTab:HookScript("OnClick", AttachAuctionatorResetButton)
+    end
+
     self.sellFramesHooked = true
 end
+
 
 -- Track count of identical mail signatures processed so concurrent identical auctions never collide
 local processedCounts = {}

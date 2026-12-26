@@ -4,5 +4,6 @@
 ## Author: Vipersbrood
 ## Version: 0.1
 ## SavedVariables: StopLossDB
+## OptionalDeps: Auctionator
 
 StopLoss.lua
