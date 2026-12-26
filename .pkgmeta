@@ -1,0 +1,6 @@
+package-as: StopLoss
+
+ignore:
+  - .github
+  - .gitignore
+  - README.md
