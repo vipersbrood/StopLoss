@@ -19,5 +19,10 @@
 ## Known Limitations (v0.1.0)
 * The pre-post warning pop-up currently intercepts Blizzard's default Auction House Sell tab (Auctionator users still get full deposit tracking, tooltips, and the **Reset Stop Loss** button on Auctionator's Selling tab).
 
+## Roadmap (v0.2.0)
+* **Auctionator Post Button Interception:** Hook Auctionator's Selling tab **Post** button so Auctionator users receive the same center-screen **Stop Loss Warning!** pop-up when listing below `Vendor + Lost Deposits + AH Cut`.
+* **Ledger Overview (`/stoploss list`):** Add a command (or compact scrollable summary) listing all items currently carrying active or lost deposits so you can review your sunk-cost items at a glance without hovering over each bag slot.
+* **Item Ignore List (`/stoploss ignore`):** Allow blacklisting specific items (such as low-deposit trade goods, consumables, or items you always relist regardless of sunk deposits) so **Stop Loss** skips tracking, tooltips, and pop-up warnings for ignored items.
+
 ## Bug Reports
 Please report bugs or edge cases on [StopLoss GitHub Issues](https://github.com/vipersbrood/StopLoss/issues) along with any Lua errors captured via **BugSack** or `/console scriptErrors 1`.
