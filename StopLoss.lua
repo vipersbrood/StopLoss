@@ -430,7 +430,7 @@ function frame:SetupTooltipHook()
     end
 end
 
--- 6. Slash Commands for Easy Testing & Item Reset (/stoploss)
+-- 6. Slash Commands for Easy Testing, Status & Item Reset (/stoploss)
 SLASH_STOPLOSS1 = "/stoploss"
 SlashCmdList["STOPLOSS"] = function(msg)
     local cmd, arg = msg:match("^(%S*)%s*(.-)$")
@@ -455,8 +455,18 @@ SlashCmdList["STOPLOSS"] = function(msg)
     elseif cmd == "test" then
         StopLossDB.lostDeposits[6948] = (StopLossDB.lostDeposits[6948] or 0) + 5000
         print("|cff00ff00[Stop Loss]|r Added 50s test lost deposit to Hearthstone. Hover over your Hearthstone to check the tooltip!")
+    elseif cmd == "status" then
+        local version = C_AddOns.GetAddOnMetadata(addonName, "Version") or "unknown"
+        local trackedItems = 0
+        for _, lost in pairs(StopLossDB.lostDeposits) do
+            if lost > 0 then trackedItems = trackedItems + 1 end
+        end
+        local auctionatorLoaded = C_AddOns.IsAddOnLoaded("Auctionator")
+        print(string.format("|cff00ccff[Stop Loss v%s]|r Tracked items: %d | Auctionator loaded: %s",
+            version, trackedItems, tostring(auctionatorLoaded)))
     else
         print("|cff00ccff[Stop Loss Commands]|r")
+        print("  |cffffff00/stoploss status|r - Shows addon version, tracked item count, and Auctionator status.")
         print("  |cffffff00/stoploss test|r - Adds a 50s test deposit loss to your Hearthstone.")
         print("  |cffffff00/stoploss reset [Item Link]|r - Clears tracked deposits for a specific item.")
         print("  |cffffff00/stoploss reset|r - Clears ALL saved deposit data.")
