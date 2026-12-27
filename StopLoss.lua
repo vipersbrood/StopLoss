@@ -184,7 +184,36 @@ function frame:HookSellFrames()
 	if self.sellFramesHooked or not AuctionHouseFrame then
 		return
 	end
+	-- Shared helper to evaluate break-even and trigger the confirmation pop-up if underpriced
+	local function ShouldBlockListing(btn, itemID, itemLink, quantity, proposedTotal)
+		if not itemID or not proposedTotal or proposedTotal <= 0 then
+			return false
+		end
 
+		local vendorPrice = select(11, C_Item.GetItemInfo(itemID)) or 0
+		local totalVendor = vendorPrice * quantity
+		local totalLost = StopLossDB.lostDeposits[itemID] or 0
+		local keepRate = GetAuctionHouseKeepRate()
+		local cutPercent = math.floor((1 - keepRate) * 100 + 0.5)
+		local minBreakEven = math.ceil((totalVendor + totalLost) / keepRate)
+
+		if proposedTotal < minBreakEven then
+			pendingPostButton = btn
+			local warningText = string.format(
+				"|cffff5555Stop Loss Warning!|r\n\nYou are listing %s for %s,\nwhich is below your break-even floor of %s\n(%s vendor + %s lost deposits, incl. %d%% AH cut).\n\nPost anyway?",
+				itemLink or "this item",
+				C_CurrencyInfo.GetCoinTextureString(proposedTotal),
+				C_CurrencyInfo.GetCoinTextureString(minBreakEven),
+				C_CurrencyInfo.GetCoinTextureString(totalVendor),
+				C_CurrencyInfo.GetCoinTextureString(totalLost),
+				cutPercent
+			)
+			StaticPopup_Show("STOPLOSS_CONFIRM_POST", warningText)
+			return true
+		end
+
+		return false
+	end
 	local function WrapPostButton(sellFrame, isCommodity)
 		if not sellFrame or not sellFrame.PostButton then
 			return
@@ -218,29 +247,8 @@ function frame:HookSellFrames()
 				proposedTotal = (buyout > 0) and buyout or bid
 			end
 
-			-- Check when either a buyout or starting bid is set
-			if itemID and proposedTotal > 0 then
-				local vendorPrice = select(11, C_Item.GetItemInfo(itemID)) or 0
-				local totalVendor = vendorPrice * quantity
-				local totalLost = StopLossDB.lostDeposits[itemID] or 0
-				local keepRate = GetAuctionHouseKeepRate()
-				local cutPercent = math.floor((1 - keepRate) * 100 + 0.5)
-				local minBreakEven = math.ceil((totalVendor + totalLost) / keepRate)
-
-				if proposedTotal < minBreakEven then
-					pendingPostButton = btn
-					local warningText = string.format(
-						"|cffff5555Stop Loss Warning!|r\n\nYou are listing %s for %s,\nwhich is below your break-even floor of %s\n(%s vendor + %s lost deposits, incl. %d%% AH cut).\n\nPost anyway?",
-						itemLink,
-						C_CurrencyInfo.GetCoinTextureString(proposedTotal),
-						C_CurrencyInfo.GetCoinTextureString(minBreakEven),
-						C_CurrencyInfo.GetCoinTextureString(totalVendor),
-						C_CurrencyInfo.GetCoinTextureString(totalLost),
-						cutPercent
-					)
-					StaticPopup_Show("STOPLOSS_CONFIRM_POST", warningText)
-					return
-				end
+			if ShouldBlockListing(btn, itemID, itemLink, quantity, proposedTotal) then
+				return
 			end
 
 			return origOnClick(btn, ...)
@@ -307,21 +315,24 @@ function frame:HookSellFrames()
 	AttachResetButton(AuctionHouseFrame.ItemSellFrame)
 	AttachResetButton(AuctionHouseFrame.CommoditiesSellFrame)
 
-	-- 3b. Attach Reset Button to Auctionator's Selling Tab (if installed)
+	-- 3b. Attach Reset Button & Post Interception to Auctionator's Selling Tab (if installed)
 	local function AttachAuctionatorResetButton()
 		local sellingFrame = _G["AuctionatorSellingFrame"]
 		local saleFrame = sellingFrame and sellingFrame.SaleItemFrame
-		if not saleFrame or saleFrame.StopLossResetBtn then
+		if not saleFrame then
 			return
 		end
 
 		local function GetAuctionatorItemID()
-			local loc = (saleFrame.itemInfo and saleFrame.itemInfo.itemLocation)
-				or (saleFrame.selectedItem and saleFrame.selectedItem.itemLocation)
-			if loc and loc:IsValid() then
-				return C_Item.GetItemID(loc), C_Item.GetItemLink(loc)
+			local info = saleFrame.itemInfo
+			if info then
+				if info.itemID then
+					return info.itemID, info.itemLink or info.itemName
+				end
+				if info.location and C_Item.DoesItemExist(info.location) then
+					return C_Item.GetItemID(info.location), C_Item.GetItemLink(info.location)
+				end
 			end
-			-- Fallback: check Auctionator's item icon link or title text
 			local link = saleFrame.Icon and saleFrame.Icon.itemLink
 			if link then
 				return C_Item.GetItemInfoInstant(link), link
@@ -335,6 +346,48 @@ function frame:HookSellFrames()
 				end
 			end
 			return nil, nil
+		end
+
+		-- Intercept Auctionator's PostItem (covers PostButton click, Enter key, and keybinds)
+		if saleFrame.PostItem and not saleFrame.StopLossPostHooked then
+			local origPostItem = saleFrame.PostItem
+			saleFrame.PostItem = function(selfFrame, confirmed, ...)
+				if bypassWarning then
+					return origPostItem(selfFrame, confirmed, ...)
+				end
+
+				local itemID, itemLabel = GetAuctionatorItemID()
+				if itemID then
+					local quantity = (
+						selfFrame.Quantity
+						and selfFrame.Quantity.GetNumber
+						and selfFrame.Quantity:GetNumber()
+					) or 1
+					if quantity < 1 then
+						quantity = 1
+					end
+
+					local unitPrice = (selfFrame.Price and selfFrame.Price.GetAmount and selfFrame.Price:GetAmount()) or 0
+					local bidPrice = (
+						selfFrame.BidPrice
+						and selfFrame.BidPrice.GetAmount
+						and selfFrame.BidPrice:GetAmount()
+					) or 0
+					local activeUnitPrice = (unitPrice > 0) and unitPrice or bidPrice
+					local proposedTotal = activeUnitPrice * quantity
+
+					if ShouldBlockListing(selfFrame.PostButton, itemID, itemLabel, quantity, proposedTotal) then
+						return
+					end
+				end
+
+				return origPostItem(selfFrame, confirmed, ...)
+			end
+			saleFrame.StopLossPostHooked = true
+		end
+
+		if saleFrame.StopLossResetBtn then
+			return
 		end
 
 		local btn = CreateFrame("Button", nil, saleFrame, "UIPanelButtonTemplate")
@@ -641,7 +694,7 @@ SlashCmdList["STOPLOSS"] = function(msg)
 		print("  |cffffff00/stoploss test|r - Adds a 50s test deposit loss to your Hearthstone.")
 		print("  |cffffff00/stoploss reset [Item Link]|r - Clears tracked deposits for a specific item.")
 		print("  |cffffff00/stoploss reset|r - Clears ALL saved deposit data.")
-        print("  |cffffff00/stoploss log|r - Shows the last 30 tracked deposit events.")
+		print("  |cffffff00/stoploss log|r - Shows the last 30 tracked deposit events.")
 		print("  |cffffff00/stoploss log [clear]|r - Shows (or clears) the last 30 tracked deposit events.")
 	end
 end
