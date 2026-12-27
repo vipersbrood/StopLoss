@@ -61,6 +61,7 @@ local function PerformStopLossReset(itemID, itemLabel, resetBtn)
 	if itemID then
 		StopLossDB.activeDeposits[itemID] = nil
 		StopLossDB.lostDeposits[itemID] = nil
+		StopLossDB.lostUnits[itemID] = nil
 		AddStopLossLog(string.format("Reset %s", itemLabel or tostring(itemID)))
 		print(string.format("|cff00ff00[Stop Loss]|r Reset tracked deposits for %s.", itemLabel or tostring(itemID)))
 		if resetBtn then
@@ -70,6 +71,7 @@ local function PerformStopLossReset(itemID, itemLabel, resetBtn)
 		StopLossDB.activeDeposits = {}
 		StopLossDB.lostDeposits = {}
 		StopLossDB.itemNames = {}
+		StopLossDB.lostUnits = {}
 		AddStopLossLog("Reset ALL tracked data")
 		print("|cff00ff00[Stop Loss]|r All tracked deposits cleared.")
 	end
@@ -128,6 +130,7 @@ frame:SetScript("OnEvent", function(self, event, arg1)
 		StopLossDB = StopLossDB or {}
 		StopLossDB.activeDeposits = StopLossDB.activeDeposits or {}
 		StopLossDB.lostDeposits = StopLossDB.lostDeposits or {}
+		StopLossDB.lostUnits = StopLossDB.lostUnits or {}
 		StopLossDB.itemNames = StopLossDB.itemNames or {}
 		StopLossDB.log = StopLossDB.log or {}
 		self:SetupAuctionHooks()
@@ -140,28 +143,24 @@ frame:SetScript("OnEvent", function(self, event, arg1)
 	end
 end)
 
--- Helper to record an active deposit into the matching AH FIFO queue
-local function RecordActiveDeposit(itemLocation, deposit)
+-- Helper to record an active deposit + quantity into the matching AH FIFO queue
+local function RecordActiveDeposit(itemLocation, deposit, quantity)
 	local itemID = C_Item.GetItemID(itemLocation)
 	local itemName = C_Item.GetItemName(itemLocation)
+	local qty = (quantity and quantity > 0) and quantity or 1
 	if itemID and deposit and deposit > 0 then
 		local ahType = GetAuctionHouseType()
 		local queues = EnsureItemQueues(itemID)
-		table.insert(queues[ahType], deposit)
+		table.insert(queues[ahType], { deposit = deposit, qty = qty })
 		if itemName then
 			StopLossDB.itemNames[itemName] = itemID
 		end
 		local label = (ahType == "neutral") and "Neutral AH" or "Faction AH"
 		local coinStr = C_CurrencyInfo.GetCoinTextureString(deposit)
-		AddStopLossLog(string.format("Posted %s (%s) — %s deposit", itemName or tostring(itemID), label, coinStr))
-		print(
-			string.format(
-				"|cff00ccff[Stop Loss]|r Tracked %s active deposit (%s) for %s.",
-				coinStr,
-				label,
-				itemName or itemID
-			)
-		)
+		local qtyLabel = (qty > 1) and string.format("%s x%d", itemName or tostring(itemID), qty)
+			or (itemName or tostring(itemID))
+		AddStopLossLog(string.format("Posted %s (%s) — %s deposit", qtyLabel, label, coinStr))
+		print(string.format("|cff00ccff[Stop Loss]|r Tracked %s active deposit (%s) for %s.", coinStr, label, qtyLabel))
 	end
 end
 
@@ -169,14 +168,27 @@ end
 function frame:SetupAuctionHooks()
 	hooksecurefunc(C_AuctionHouse, "PostItem", function(itemLocation, duration, quantity, bid, buyout)
 		local deposit = C_AuctionHouse.CalculateItemDeposit(itemLocation, duration, quantity)
-		RecordActiveDeposit(itemLocation, deposit)
+		RecordActiveDeposit(itemLocation, deposit, quantity)
 	end)
 
 	hooksecurefunc(C_AuctionHouse, "PostCommodity", function(itemLocation, duration, quantity, unitPrice)
 		local itemID = C_Item.GetItemID(itemLocation)
 		local deposit = itemID and C_AuctionHouse.CalculateCommodityDeposit(itemID, duration, quantity)
-		RecordActiveDeposit(itemLocation, deposit)
+		RecordActiveDeposit(itemLocation, deposit, quantity)
 	end)
+end
+-- Helper to compute how much of an item's cumulative lost deposits applies to a given stack quantity
+local function GetAllocatedLostDeposit(itemID, stackQty)
+	local totalLost = (StopLossDB.lostDeposits and StopLossDB.lostDeposits[itemID]) or 0
+	if totalLost <= 0 then
+		return 0
+	end
+	local lostUnits = (StopLossDB.lostUnits and StopLossDB.lostUnits[itemID]) or 0
+	local qty = (stackQty and stackQty > 0) and stackQty or 1
+	if lostUnits > qty then
+		return math.ceil(totalLost * (qty / lostUnits))
+	end
+	return totalLost
 end
 
 -- 3. Intercept the Auction House "Create Auction" Buttons & Attach Reset Buttons
@@ -192,7 +204,7 @@ function frame:HookSellFrames()
 
 		local vendorPrice = select(11, C_Item.GetItemInfo(itemID)) or 0
 		local totalVendor = vendorPrice * quantity
-		local totalLost = StopLossDB.lostDeposits[itemID] or 0
+		local totalLost = GetAllocatedLostDeposit(itemID, quantity)
 		local keepRate = GetAuctionHouseKeepRate()
 		local cutPercent = math.floor((1 - keepRate) * 100 + 0.5)
 		local minBreakEven = math.ceil((totalVendor + totalLost) / keepRate)
@@ -367,7 +379,8 @@ function frame:HookSellFrames()
 						quantity = 1
 					end
 
-					local unitPrice = (selfFrame.Price and selfFrame.Price.GetAmount and selfFrame.Price:GetAmount()) or 0
+					local unitPrice = (selfFrame.Price and selfFrame.Price.GetAmount and selfFrame.Price:GetAmount())
+						or 0
 					local bidPrice = (
 						selfFrame.BidPrice
 						and selfFrame.BidPrice.GetAmount
@@ -439,8 +452,56 @@ function frame:HookSellFrames()
 	self.sellFramesHooked = true
 end
 
--- Track count of identical mail signatures processed so concurrent identical auctions never collide
+-- Track count of identical mail signatures currently sitting unlooted in the inbox
 local processedCounts = {}
+
+local function BuildAuctionMailKey(index, sender, subject, itemID, itemName, daysLeft, money)
+	local stackCount = select(3, GetInboxItem(index, 1)) or 1
+	return string.format(
+		"%s|%s|%s|%d|%.3f|%s",
+		sender,
+		tostring(subject),
+		tostring(itemID or itemName),
+		stackCount,
+		daysLeft or 0,
+		tostring(money or 0)
+	)
+end
+
+-- Decrement processedCounts immediately when a player loots/takes an auction mail
+local function OnInboxMailTaken(index)
+	if not index then
+		return
+	end
+	local _, _, sender, subject, money, _, daysLeft = GetInboxHeaderInfo(index)
+	if sender and sender:find("Auction House") then
+		local _, itemName = GetInboxInvoiceInfo(index)
+		local itemLink = GetInboxItemLink(index, 1)
+		local itemID = itemLink and C_Item.GetItemInfoInstant(itemLink)
+		local mailKey = BuildAuctionMailKey(index, sender, subject, itemID, itemName, daysLeft, money)
+		if processedCounts[mailKey] and processedCounts[mailKey] > 0 then
+			processedCounts[mailKey] = processedCounts[mailKey] - 1
+			if processedCounts[mailKey] == 0 then
+				processedCounts[mailKey] = nil
+			end
+		end
+	end
+end
+
+hooksecurefunc("TakeInboxItem", OnInboxMailTaken)
+hooksecurefunc("TakeInboxMoney", OnInboxMailTaken)
+hooksecurefunc("AutoLootMailItem", OnInboxMailTaken)
+
+-- Helper to normalize legacy numeric queue entries into { deposit, qty } tables
+local function NormalizeQueueEntry(queue, index)
+	local raw = queue[index]
+	if type(raw) == "number" then
+		local normalized = { deposit = raw, qty = 1 }
+		queue[index] = normalized
+		return normalized
+	end
+	return raw
+end
 
 -- 4. Scan Mailbox for Expired vs. Sold Auctions
 function frame:ScanMailboxForAuctions()
@@ -460,14 +521,7 @@ function frame:ScanMailboxForAuctions()
 
 		if sender and sender:find("Auction House") then
 			local ahType = sender:find("Blackwater") and "neutral" or "faction"
-			local mailKey = string.format(
-				"%s|%s|%s|%.3f|%s",
-				sender,
-				tostring(subject),
-				tostring(itemID or itemName),
-				daysLeft or 0,
-				tostring(money or 0)
-			)
+			local mailKey = BuildAuctionMailKey(i, sender, subject, itemID, itemName, daysLeft, money)
 
 			seenThisScan[mailKey] = (seenThisScan[mailKey] or 0) + 1
 			local alreadyProcessed = processedCounts[mailKey] or 0
@@ -479,57 +533,139 @@ function frame:ScanMailboxForAuctions()
 					local queue = queues[ahType]
 					if queue and #queue > 0 then
 						processedCounts[mailKey] = alreadyProcessed + 1
-						local lost = table.remove(queue, 1)
-						StopLossDB.lostDeposits[itemID] = (StopLossDB.lostDeposits[itemID] or 0) + lost
-						local label = (ahType == "neutral") and "Neutral AH" or "Faction AH"
-						local coinStr = C_CurrencyInfo.GetCoinTextureString(lost)
-						AddStopLossLog(string.format("Expired %s (%s) — +%s lost", itemLink, label, coinStr))
-						print(
-							string.format(
-								"|cffff5555[Stop Loss]|r Logged %s lost deposit (%s) for %s.",
-								coinStr,
-								label,
-								itemLink
+						local entry = NormalizeQueueEntry(queue, 1)
+						table.remove(queue, 1)
+						local lost = entry and entry.deposit or 0
+						local expiredQty = (entry and entry.qty and entry.qty > 0) and entry.qty or 1
+						if lost > 0 then
+							StopLossDB.lostDeposits[itemID] = (StopLossDB.lostDeposits[itemID] or 0) + lost
+							StopLossDB.lostUnits[itemID] = (StopLossDB.lostUnits[itemID] or 0) + expiredQty
+							local label = (ahType == "neutral") and "Neutral AH" or "Faction AH"
+							local coinStr = C_CurrencyInfo.GetCoinTextureString(lost)
+							local qtyLabel = (expiredQty > 1) and string.format("%s x%d", itemLink, expiredQty)
+								or itemLink
+							AddStopLossLog(string.format("Expired %s (%s) — +%s lost", qtyLabel, label, coinStr))
+							print(
+								string.format(
+									"|cffff5555[Stop Loss]|r Logged %s lost deposit (%s) for %s.",
+									coinStr,
+									label,
+									qtyLabel
+								)
 							)
-						)
+						end
 					end
 				end
 
 				-- Sold auction invoice
 				if invoiceType == "seller" and itemName then
-					local soldID = StopLossDB.itemNames[itemName]
+					-- Parse optional "(qty)" suffix on commodity invoices (e.g., "Copper Modulator (20)")
+					local baseName, qtyStr = itemName:match("^(.-)%s*%((%d+)%)$")
+					local cleanName = baseName or itemName
+					local soldQty = tonumber(qtyStr) or 1
+
+					local soldID = StopLossDB.itemNames[cleanName]
 					if not soldID then
-						local _, soldLink = C_Item.GetItemInfo(itemName)
+						local _, soldLink = C_Item.GetItemInfo(cleanName)
 						soldID = soldLink and C_Item.GetItemInfoInstant(soldLink)
 					end
+
 					if soldID then
 						processedCounts[mailKey] = alreadyProcessed + 1
 						local queues = EnsureItemQueues(soldID)
 						local queue = queues[ahType]
 						local hadActive = false
-						if queue and #queue > 0 then
-							table.remove(queue, 1)
+						local remainingToConsume = soldQty
+
+						while queue and #queue > 0 and remainingToConsume > 0 do
+							local entry = NormalizeQueueEntry(queue, 1)
 							hadActive = true
+							if entry.qty > remainingToConsume then
+								-- Partial commodity sale: reduce quantity & deposit proportionally
+								local deducted = math.floor(entry.deposit * (remainingToConsume / entry.qty))
+								entry.deposit = math.max(0, entry.deposit - deducted)
+								entry.qty = entry.qty - remainingToConsume
+								remainingToConsume = 0
+							else
+								-- Full batch (or remainder) sold: pop this queue entry
+								remainingToConsume = remainingToConsume - entry.qty
+								table.remove(queue, 1)
+							end
 						end
+
 						local label = (ahType == "neutral") and "Neutral AH" or "Faction AH"
+						local displaySale = (soldQty > 1) and string.format("%s x%d", cleanName, soldQty) or cleanName
+
 						if (StopLossDB.lostDeposits[soldID] or 0) > 0 then
-							StopLossDB.lostDeposits[soldID] = 0
-							AddStopLossLog(string.format("Sold %s (%s) — cleared lost deposits", itemName, label))
-							print(
-								string.format(
-									"|cff00ff00[Stop Loss]|r Sold %s — cleared tracked lost deposits.",
-									itemName
+							local recovered = GetAllocatedLostDeposit(soldID, soldQty)
+							StopLossDB.lostDeposits[soldID] = math.max(0, StopLossDB.lostDeposits[soldID] - recovered)
+							StopLossDB.lostUnits[soldID] = math.max(0, (StopLossDB.lostUnits[soldID] or 0) - soldQty)
+							if StopLossDB.lostDeposits[soldID] == 0 then
+								StopLossDB.lostUnits[soldID] = 0
+							end
+
+							local remLost = StopLossDB.lostDeposits[soldID]
+							if remLost > 0 then
+								local remCoin = C_CurrencyInfo.GetCoinTextureString(remLost)
+								AddStopLossLog(
+									string.format(
+										"Sold %s (%s) — %s lost deposits remaining",
+										displaySale,
+										label,
+										remCoin
+									)
 								)
-							)
+								print(
+									string.format(
+										"|cff00ff00[Stop Loss]|r Sold %s — recovered share of lost deposits (%s remaining).",
+										displaySale,
+										remCoin
+									)
+								)
+							else
+								AddStopLossLog(
+									string.format("Sold %s (%s) — cleared lost deposits", displaySale, label)
+								)
+								print(
+									string.format(
+										"|cff00ff00[Stop Loss]|r Sold %s — cleared tracked lost deposits.",
+										displaySale
+									)
+								)
+							end
 						elseif hadActive then
-							AddStopLossLog(string.format("Sold %s (%s) — cleared active listing", itemName, label))
-							print(
-								string.format(
-									"|cff00ff00[Stop Loss]|r Sold %s (%s) — cleared active listing.",
-									itemName,
-									label
+							if queue and #queue > 0 and queue[1].qty > 0 then
+								local remCoin = C_CurrencyInfo.GetCoinTextureString(queue[1].deposit)
+								AddStopLossLog(
+									string.format(
+										"Sold %s (%s) — %d remaining (%s deposit)",
+										displaySale,
+										label,
+										queue[1].qty,
+										remCoin
+									)
 								)
-							)
+								print(
+									string.format(
+										"|cff00ff00[Stop Loss]|r Sold %s (%s) — %d remaining in active listing (%s deposit).",
+										displaySale,
+										label,
+										queue[1].qty,
+										remCoin
+									)
+								)
+							else
+								AddStopLossLog(
+									string.format("Sold %s (%s) — cleared active listing", displaySale, label)
+								)
+								print(
+									string.format(
+										"|cff00ff00[Stop Loss]|r Sold %s (%s) — cleared active listing.",
+										displaySale,
+										label
+									)
+								)
+							end
 						end
 					end
 				end
@@ -581,10 +717,11 @@ function frame:SetupTooltipHook()
 
 			if lost > 0 or totalActive > 0 then
 				local stackCount = GetHoveredStackCount(tooltip)
+				local allocatedLost = GetAllocatedLostDeposit(itemID, stackCount)
 				local vendorPrice = select(11, C_Item.GetItemInfo(itemID)) or 0
 				local totalVendor = vendorPrice * stackCount
-				local factionBreakEven = math.ceil((totalVendor + lost) / 0.95)
-				local neutralBreakEven = math.ceil((totalVendor + lost) / 0.85)
+				local factionBreakEven = math.ceil((totalVendor + allocatedLost) / 0.95)
+				local neutralBreakEven = math.ceil((totalVendor + allocatedLost) / 0.85)
 
 				tooltip:AddLine(" ")
 				if stackCount > 1 then
@@ -601,7 +738,7 @@ function frame:SetupTooltipHook()
 				if lost > 0 then
 					tooltip:AddDoubleLine(
 						"Lost Deposits:",
-						C_CurrencyInfo.GetCoinTextureString(lost),
+						C_CurrencyInfo.GetCoinTextureString(allocatedLost),
 						0.8,
 						0.8,
 						0.8,
@@ -695,6 +832,6 @@ SlashCmdList["STOPLOSS"] = function(msg)
 		print("  |cffffff00/stoploss reset [Item Link]|r - Clears tracked deposits for a specific item.")
 		print("  |cffffff00/stoploss reset|r - Clears ALL saved deposit data.")
 		print("  |cffffff00/stoploss log|r - Shows the last 30 tracked deposit events.")
-		print("  |cffffff00/stoploss log [clear]|r - Shows (or clears) the last 30 tracked deposit events.")
+		print("  |cffffff00/stoploss log clear|r - Clears the last tracked deposit event log.")
 	end
 end
