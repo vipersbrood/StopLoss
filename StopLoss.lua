@@ -7,6 +7,8 @@ frame:RegisterEvent("AUCTION_HOUSE_SHOW")
 
 local bypassWarning = false
 local pendingPostButton = nil
+-- Track count of identical mail signatures currently sitting unlooted in the inbox
+local processedCounts = {}
 
 -- Helper to detect whether we are interacting with a Neutral or Faction Auctioneer
 local function GetAuctionHouseType()
@@ -46,13 +48,53 @@ StaticPopupDialogs["STOPLOSS_CONFIRM_POST"] = {
 	hideOnEscape = true,
 	preferredIndex = 3,
 }
--- Helper to append a timestamped event to the rolling log (capped at 30 entries)
+-- Helper to append a timestamped event to the rolling log (capped by Settings, default 250)
 local function AddStopLossLog(entry)
 	StopLossDB.log = StopLossDB.log or {}
+	local maxEntries = (StopLossDB.settings and StopLossDB.settings.maxLogEntries) or 250
 	local timestamp = date("%m/%d %H:%M:%S")
 	table.insert(StopLossDB.log, string.format("[%s] %s", timestamp, entry))
-	while #StopLossDB.log > 30 do
+	while #StopLossDB.log > maxEntries do
 		table.remove(StopLossDB.log, 1)
+	end
+end
+
+-- Helper to print routine chat notifications only when enabled in Settings
+local function StopLossPrint(msg)
+	if not StopLossDB or not StopLossDB.settings or StopLossDB.settings.chatNotifications ~= false then
+		print(msg)
+	end
+end
+
+-- Helper to check if an itemID is currently on the ignore list
+local function IsItemIgnored(itemID)
+	return itemID and StopLossDB.ignoredItems and StopLossDB.ignoredItems[itemID] ~= nil
+end
+
+-- Helper to add or remove an item from the ignore list (and clear tracked data when ignoring)
+local function ToggleStopLossIgnore(itemID, itemLabel)
+	if not itemID then
+		return
+	end
+	StopLossDB.ignoredItems = StopLossDB.ignoredItems or {}
+	if StopLossDB.ignoredItems[itemID] then
+		local savedLabel = StopLossDB.ignoredItems[itemID]
+		StopLossDB.ignoredItems[itemID] = nil
+		AddStopLossLog(string.format("Un-ignored %s", itemLabel or savedLabel))
+		StopLossPrint(
+			string.format("|cff00ff00[Stop Loss]|r Removed %s from the ignore list.", itemLabel or savedLabel)
+		)
+	else
+		local itemName = itemLabel or C_Item.GetItemNameByID(itemID) or tostring(itemID)
+		StopLossDB.ignoredItems[itemID] = itemName
+		StopLossDB.activeDeposits[itemID] = nil
+		StopLossDB.lostDeposits[itemID] = nil
+		StopLossDB.lostUnits[itemID] = nil
+		AddStopLossLog(string.format("Ignored %s", itemName))
+		StopLossPrint(string.format("|cffffcc00[Stop Loss]|r Added %s to the ignore list.", itemName))
+	end
+	if StopLoss.RefreshLedger then
+		StopLoss.RefreshLedger()
 	end
 end
 
@@ -74,6 +116,9 @@ local function PerformStopLossReset(itemID, itemLabel, resetBtn)
 		StopLossDB.lostUnits = {}
 		AddStopLossLog("Reset ALL tracked data")
 		print("|cff00ff00[Stop Loss]|r All tracked deposits cleared.")
+	end
+	if StopLoss.RefreshLedger then
+		StopLoss.RefreshLedger()
 	end
 end
 
@@ -133,9 +178,28 @@ frame:SetScript("OnEvent", function(self, event, arg1)
 		StopLossDB.lostUnits = StopLossDB.lostUnits or {}
 		StopLossDB.itemNames = StopLossDB.itemNames or {}
 		StopLossDB.log = StopLossDB.log or {}
+		StopLossDB.ignoredItems = StopLossDB.ignoredItems or {}
+		StopLossDB.processedMails = StopLossDB.processedMails or {}
+		processedCounts = StopLossDB.processedMails
+		StopLossDB.settings = StopLossDB.settings or {}
+		local defaults = {
+			showMinimapButton = true,
+			chatNotifications = true,
+			showVendorAlert = true,
+			tooltipPerUnitDefault = false,
+			maxLogEntries = 250,
+			minimapAngle = 220,
+		}
+		for k, v in pairs(defaults) do
+			if StopLossDB.settings[k] == nil then
+				StopLossDB.settings[k] = v
+			end
+		end
 		self:SetupAuctionHooks()
 		self:SetupTooltipHook()
-		print("|cff00ff00[Stop Loss]|r Loaded. Type |cffffff00/stoploss|r for test commands.")
+		self:CreateMinimapButton()
+		self:CreateLedgerWindow()
+		print("|cff00ff00[Stop Loss]|r Loaded. Type |cffffff00/stoploss|r to open the ledger.")
 	elseif event == "MAIL_INBOX_UPDATE" then
 		self:ScanMailboxForAuctions()
 	elseif event == "AUCTION_HOUSE_SHOW" then
@@ -146,6 +210,9 @@ end)
 -- Helper to record an active deposit + quantity into the matching AH FIFO queue
 local function RecordActiveDeposit(itemLocation, deposit, quantity)
 	local itemID = C_Item.GetItemID(itemLocation)
+	if IsItemIgnored(itemID) then
+		return
+	end
 	local itemName = C_Item.GetItemName(itemLocation)
 	local qty = (quantity and quantity > 0) and quantity or 1
 	if itemID and deposit and deposit > 0 then
@@ -198,7 +265,7 @@ function frame:HookSellFrames()
 	end
 	-- Shared helper to evaluate break-even and trigger the confirmation pop-up if underpriced
 	local function ShouldBlockListing(btn, itemID, itemLink, quantity, proposedTotal)
-		if not itemID or not proposedTotal or proposedTotal <= 0 then
+		if not itemID or IsItemIgnored(itemID) or not proposedTotal or proposedTotal <= 0 then
 			return false
 		end
 
@@ -272,7 +339,7 @@ function frame:HookSellFrames()
 
 	-- Shared helper to check if an itemID has tracked data
 	local function HasTrackedData(itemID)
-		if not itemID then
+		if not itemID or IsItemIgnored(itemID) then
 			return false
 		end
 		local hasLost = (StopLossDB.lostDeposits[itemID] or 0) > 0
@@ -452,18 +519,16 @@ function frame:HookSellFrames()
 	self.sellFramesHooked = true
 end
 
--- Track count of identical mail signatures currently sitting unlooted in the inbox
-local processedCounts = {}
-
-local function BuildAuctionMailKey(index, sender, subject, itemID, itemName, daysLeft, money)
+local function BuildAuctionMailKey(index, sender, subject, itemID, itemName, money)
 	local stackCount = select(3, GetInboxItem(index, 1)) or 1
+	local cleanSubject = subject and subject:gsub("%s*%(%d+%)%s*$", "") or ""
+	local cleanItem = itemName and itemName:gsub("%s*%(%d+%)%s*$", "") or ""
 	return string.format(
-		"%s|%s|%s|%d|%.3f|%s",
+		"%s|%s|%s|%d|%s",
 		sender,
-		tostring(subject),
-		tostring(itemID or itemName),
+		cleanSubject,
+		tostring(itemID or cleanItem),
 		stackCount,
-		daysLeft or 0,
 		tostring(money or 0)
 	)
 end
@@ -478,7 +543,7 @@ local function OnInboxMailTaken(index)
 		local _, itemName = GetInboxInvoiceInfo(index)
 		local itemLink = GetInboxItemLink(index, 1)
 		local itemID = itemLink and C_Item.GetItemInfoInstant(itemLink)
-		local mailKey = BuildAuctionMailKey(index, sender, subject, itemID, itemName, daysLeft, money)
+		local mailKey = BuildAuctionMailKey(index, sender, subject, itemID, itemName, money)
 		if processedCounts[mailKey] and processedCounts[mailKey] > 0 then
 			processedCounts[mailKey] = processedCounts[mailKey] - 1
 			if processedCounts[mailKey] == 0 then
@@ -514,157 +579,164 @@ function frame:ScanMailboxForAuctions()
 	local seenThisScan = {}
 
 	for i = 1, numItems do
-		local _, _, sender, subject, money, _, daysLeft = GetInboxHeaderInfo(i)
+		local _, _, sender, subject, money = GetInboxHeaderInfo(i)
 		local invoiceType, itemName = GetInboxInvoiceInfo(i)
 		local itemLink = GetInboxItemLink(i, 1)
 		local itemID = itemLink and C_Item.GetItemInfoInstant(itemLink)
 
 		if sender and sender:find("Auction House") then
 			local ahType = sender:find("Blackwater") and "neutral" or "faction"
-			local mailKey = BuildAuctionMailKey(i, sender, subject, itemID, itemName, daysLeft, money)
+			local isReady = (invoiceType == "seller" and itemName and itemName ~= "")
+				or (not invoiceType and itemID ~= nil)
 
-			seenThisScan[mailKey] = (seenThisScan[mailKey] or 0) + 1
-			local alreadyProcessed = processedCounts[mailKey] or 0
+			if isReady then
+				local mailKey = BuildAuctionMailKey(i, sender, subject, itemID, itemName, money)
+				seenThisScan[mailKey] = (seenThisScan[mailKey] or 0) + 1
+				local alreadyProcessed = processedCounts[mailKey] or 0
 
-			if seenThisScan[mailKey] > alreadyProcessed then
-				-- Expired/Canceled auction
-				if itemID and not invoiceType then
-					local queues = EnsureItemQueues(itemID)
-					local queue = queues[ahType]
-					if queue and #queue > 0 then
-						processedCounts[mailKey] = alreadyProcessed + 1
-						local entry = NormalizeQueueEntry(queue, 1)
-						table.remove(queue, 1)
-						local lost = entry and entry.deposit or 0
-						local expiredQty = (entry and entry.qty and entry.qty > 0) and entry.qty or 1
-						if lost > 0 then
-							StopLossDB.lostDeposits[itemID] = (StopLossDB.lostDeposits[itemID] or 0) + lost
-							StopLossDB.lostUnits[itemID] = (StopLossDB.lostUnits[itemID] or 0) + expiredQty
-							local label = (ahType == "neutral") and "Neutral AH" or "Faction AH"
-							local coinStr = C_CurrencyInfo.GetCoinTextureString(lost)
-							local qtyLabel = (expiredQty > 1) and string.format("%s x%d", itemLink, expiredQty)
-								or itemLink
-							AddStopLossLog(string.format("Expired %s (%s) — +%s lost", qtyLabel, label, coinStr))
-							print(
-								string.format(
-									"|cffff5555[Stop Loss]|r Logged %s lost deposit (%s) for %s.",
-									coinStr,
-									label,
-									qtyLabel
-								)
-							)
-						end
-					end
-				end
-
-				-- Sold auction invoice
-				if invoiceType == "seller" and itemName then
-					-- Parse optional "(qty)" suffix on commodity invoices (e.g., "Copper Modulator (20)")
-					local baseName, qtyStr = itemName:match("^(.-)%s*%((%d+)%)$")
-					local cleanName = baseName or itemName
-					local soldQty = tonumber(qtyStr) or 1
-
-					local soldID = StopLossDB.itemNames[cleanName]
-					if not soldID then
-						local _, soldLink = C_Item.GetItemInfo(cleanName)
-						soldID = soldLink and C_Item.GetItemInfoInstant(soldLink)
-					end
-
-					if soldID then
-						processedCounts[mailKey] = alreadyProcessed + 1
-						local queues = EnsureItemQueues(soldID)
+				if seenThisScan[mailKey] > alreadyProcessed then
+					-- Guard 1: Expired/Canceled auction (skip ignored items)
+					if itemID and not invoiceType and not IsItemIgnored(itemID) then
+						local queues = EnsureItemQueues(itemID)
 						local queue = queues[ahType]
-						local hadActive = false
-						local remainingToConsume = soldQty
-
-						while queue and #queue > 0 and remainingToConsume > 0 do
+						if queue and #queue > 0 then
+							processedCounts[mailKey] = alreadyProcessed + 1
 							local entry = NormalizeQueueEntry(queue, 1)
-							hadActive = true
-							if entry.qty > remainingToConsume then
-								-- Partial commodity sale: reduce quantity & deposit proportionally
-								local deducted = math.floor(entry.deposit * (remainingToConsume / entry.qty))
-								entry.deposit = math.max(0, entry.deposit - deducted)
-								entry.qty = entry.qty - remainingToConsume
-								remainingToConsume = 0
-							else
-								-- Full batch (or remainder) sold: pop this queue entry
-								remainingToConsume = remainingToConsume - entry.qty
-								table.remove(queue, 1)
+							table.remove(queue, 1)
+							local lost = entry and entry.deposit or 0
+							local expiredQty = (entry and entry.qty and entry.qty > 0) and entry.qty or 1
+							if lost > 0 then
+								StopLossDB.lostDeposits[itemID] = (StopLossDB.lostDeposits[itemID] or 0) + lost
+								StopLossDB.lostUnits[itemID] = (StopLossDB.lostUnits[itemID] or 0) + expiredQty
+								local label = (ahType == "neutral") and "Neutral AH" or "Faction AH"
+								local coinStr = C_CurrencyInfo.GetCoinTextureString(lost)
+								local qtyLabel = (expiredQty > 1) and string.format("%s x%d", itemLink, expiredQty)
+									or itemLink
+								AddStopLossLog(string.format("Expired %s (%s) — +%s lost", qtyLabel, label, coinStr))
+								StopLossPrint(
+									string.format(
+										"|cffff5555[Stop Loss]|r Logged %s lost deposit (%s) for %s.",
+										coinStr,
+										label,
+										qtyLabel
+									)
+								)
 							end
 						end
+					end
 
-						local label = (ahType == "neutral") and "Neutral AH" or "Faction AH"
-						local displaySale = (soldQty > 1) and string.format("%s x%d", cleanName, soldQty) or cleanName
+					-- Guard 2: Sold auction invoice (skip ignored items)
+					if invoiceType == "seller" and itemName and itemName ~= "" then
+						local baseName, qtyStr = itemName:match("^(.-)%s*%((%d+)%)$")
+						local cleanName = baseName or itemName
+						if not qtyStr and subject then
+							qtyStr = subject:match("%((%d+)%)%s*$")
+						end
+						local soldQty = tonumber(qtyStr) or 1
 
-						if (StopLossDB.lostDeposits[soldID] or 0) > 0 then
-							local recovered = GetAllocatedLostDeposit(soldID, soldQty)
-							StopLossDB.lostDeposits[soldID] = math.max(0, StopLossDB.lostDeposits[soldID] - recovered)
-							StopLossDB.lostUnits[soldID] = math.max(0, (StopLossDB.lostUnits[soldID] or 0) - soldQty)
-							if StopLossDB.lostDeposits[soldID] == 0 then
-								StopLossDB.lostUnits[soldID] = 0
+						local soldID = StopLossDB.itemNames[cleanName]
+						if not soldID then
+							local _, soldLink = C_Item.GetItemInfo(cleanName)
+							soldID = soldLink and C_Item.GetItemInfoInstant(soldLink)
+						end
+
+						if soldID and not IsItemIgnored(soldID) then
+							processedCounts[mailKey] = alreadyProcessed + 1
+							local queues = EnsureItemQueues(soldID)
+							local queue = queues[ahType]
+							local hadActive = false
+							local remainingToConsume = soldQty
+
+							while queue and #queue > 0 and remainingToConsume > 0 do
+								local entry = NormalizeQueueEntry(queue, 1)
+								hadActive = true
+								if entry.qty > remainingToConsume then
+									local deducted = math.floor(entry.deposit * (remainingToConsume / entry.qty))
+									entry.deposit = math.max(0, entry.deposit - deducted)
+									entry.qty = entry.qty - remainingToConsume
+									remainingToConsume = 0
+								else
+									remainingToConsume = remainingToConsume - entry.qty
+									table.remove(queue, 1)
+								end
 							end
 
-							local remLost = StopLossDB.lostDeposits[soldID]
-							if remLost > 0 then
-								local remCoin = C_CurrencyInfo.GetCoinTextureString(remLost)
-								AddStopLossLog(
-									string.format(
-										"Sold %s (%s) — %s lost deposits remaining",
-										displaySale,
-										label,
-										remCoin
+							local label = (ahType == "neutral") and "Neutral AH" or "Faction AH"
+							local displaySale = (soldQty > 1) and string.format("%s x%d", cleanName, soldQty)
+								or cleanName
+
+							if (StopLossDB.lostDeposits[soldID] or 0) > 0 then
+								local recovered = GetAllocatedLostDeposit(soldID, soldQty)
+								StopLossDB.lostDeposits[soldID] =
+									math.max(0, StopLossDB.lostDeposits[soldID] - recovered)
+								StopLossDB.lostUnits[soldID] =
+									math.max(0, (StopLossDB.lostUnits[soldID] or 0) - soldQty)
+								if StopLossDB.lostDeposits[soldID] == 0 then
+									StopLossDB.lostUnits[soldID] = 0
+								end
+
+								local remLost = StopLossDB.lostDeposits[soldID]
+								if remLost > 0 then
+									local remCoin = C_CurrencyInfo.GetCoinTextureString(remLost)
+									AddStopLossLog(
+										string.format(
+											"Sold %s (%s) — %s lost deposits remaining",
+											displaySale,
+											label,
+											remCoin
+										)
 									)
-								)
-								print(
-									string.format(
-										"|cff00ff00[Stop Loss]|r Sold %s — recovered share of lost deposits (%s remaining).",
-										displaySale,
-										remCoin
+									StopLossPrint(
+										string.format(
+											"|cff00ff00[Stop Loss]|r Sold %s — recovered share of lost deposits (%s remaining).",
+											displaySale,
+											remCoin
+										)
 									)
-								)
-							else
-								AddStopLossLog(
-									string.format("Sold %s (%s) — cleared lost deposits", displaySale, label)
-								)
-								print(
-									string.format(
-										"|cff00ff00[Stop Loss]|r Sold %s — cleared tracked lost deposits.",
-										displaySale
+								else
+									AddStopLossLog(
+										string.format("Sold %s (%s) — cleared lost deposits", displaySale, label)
 									)
-								)
-							end
-						elseif hadActive then
-							if queue and #queue > 0 and queue[1].qty > 0 then
-								local remCoin = C_CurrencyInfo.GetCoinTextureString(queue[1].deposit)
-								AddStopLossLog(
-									string.format(
-										"Sold %s (%s) — %d remaining (%s deposit)",
-										displaySale,
-										label,
-										queue[1].qty,
-										remCoin
+									StopLossPrint(
+										string.format(
+											"|cff00ff00[Stop Loss]|r Sold %s — cleared tracked lost deposits.",
+											displaySale
+										)
 									)
-								)
-								print(
-									string.format(
-										"|cff00ff00[Stop Loss]|r Sold %s (%s) — %d remaining in active listing (%s deposit).",
-										displaySale,
-										label,
-										queue[1].qty,
-										remCoin
+								end
+							elseif hadActive then
+								if queue and #queue > 0 and queue[1].qty > 0 then
+									local remCoin = C_CurrencyInfo.GetCoinTextureString(queue[1].deposit)
+									AddStopLossLog(
+										string.format(
+											"Sold %s (%s) — %d remaining (%s deposit)",
+											displaySale,
+											label,
+											queue[1].qty,
+											remCoin
+										)
 									)
-								)
-							else
-								AddStopLossLog(
-									string.format("Sold %s (%s) — cleared active listing", displaySale, label)
-								)
-								print(
-									string.format(
-										"|cff00ff00[Stop Loss]|r Sold %s (%s) — cleared active listing.",
-										displaySale,
-										label
+									StopLossPrint(
+										string.format(
+											"|cff00ff00[Stop Loss]|r Sold %s (%s) — %d remaining in active listing (%s deposit).",
+											displaySale,
+											label,
+											queue[1].qty,
+											remCoin
+										)
 									)
-								)
+								else
+									AddStopLossLog(
+										string.format("Sold %s (%s) — cleared active listing", displaySale, label)
+									)
+									StopLossPrint(
+										string.format(
+											"|cff00ff00[Stop Loss]|r Sold %s (%s) — cleared active listing.",
+											displaySale,
+											label
+										)
+									)
+								end
 							end
 						end
 					end
@@ -704,8 +776,11 @@ end
 function frame:SetupTooltipHook()
 	if TooltipDataProcessor and Enum and Enum.TooltipDataType then
 		TooltipDataProcessor.AddTooltipPostCall(Enum.TooltipDataType.Item, function(tooltip, data)
+			if SpellIsTargeting() or CursorHasItem() then
+				return
+			end
 			local itemID = data and data.id
-			if not itemID then
+			if not itemID or IsItemIgnored(itemID) then
 				return
 			end
 
@@ -771,6 +846,468 @@ function frame:SetupTooltipHook()
 		end)
 	end
 end
+-- 5b. Minimap Button & 4-Tab Graphical Ledger Window
+function frame:CreateMinimapButton()
+	if self.minimapBtn then
+		return
+	end
+
+	-- Named LibDBIcon10_StopLoss so minimap button collectors auto-detect it
+	local btn = CreateFrame("Button", "LibDBIcon10_StopLoss", Minimap)
+	btn:SetSize(31, 31)
+	btn:SetFrameStrata("MEDIUM")
+	btn:SetFrameLevel(8)
+	btn:EnableMouse(true)
+	btn:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+	btn:RegisterForDrag("LeftButton")
+
+	local overlay = btn:CreateTexture(nil, "OVERLAY")
+	overlay:SetSize(53, 53)
+	overlay:SetTexture("Interface\\Minimap\\MiniMap-TrackingBorder")
+	overlay:SetPoint("TOPLEFT")
+
+	local bg = btn:CreateTexture(nil, "BACKGROUND")
+	bg:SetSize(20, 20)
+	bg:SetTexture("Interface\\Minimap\\UI-Minimap-Background")
+	bg:SetPoint("TOPLEFT", 7, -5)
+
+	local icon = btn:CreateTexture(nil, "ARTWORK")
+	icon:SetSize(18, 18)
+	icon:SetTexture("Interface\\Icons\\INV_Misc_Coin_01")
+	icon:SetPoint("TOPLEFT", 7, -6)
+
+	btn:SetHighlightTexture("Interface\\Minimap\\UI-Minimap-ZoomButton-Highlight")
+
+	local function UpdatePosition()
+		local angle = math.rad(StopLossDB.settings.minimapAngle or 220)
+		local x = math.cos(angle) * 80
+		local y = math.sin(angle) * 80
+		btn:ClearAllPoints()
+		btn:SetPoint("CENTER", Minimap, "CENTER", x, y)
+	end
+
+	btn:SetScript("OnDragStart", function(selfBtn)
+		selfBtn:SetScript("OnUpdate", function()
+			local mx, my = Minimap:GetCenter()
+			local cx, cy = GetCursorPosition()
+			local scale = Minimap:GetEffectiveScale()
+			cx, cy = cx / scale, cy / scale
+			StopLossDB.settings.minimapAngle = math.deg(math.atan2(cy - my, cx - mx))
+			UpdatePosition()
+		end)
+	end)
+
+	btn:SetScript("OnDragStop", function(selfBtn)
+		selfBtn:SetScript("OnUpdate", nil)
+	end)
+
+	btn:SetScript("OnClick", function()
+		if StopLoss.LedgerFrame then
+			if StopLoss.LedgerFrame:IsShown() then
+				StopLoss.LedgerFrame:Hide()
+			else
+				if StopLoss.RefreshLedger then
+					StopLoss.RefreshLedger()
+				end
+				StopLoss.LedgerFrame:Show()
+			end
+		end
+	end)
+
+	btn:SetScript("OnEnter", function(selfBtn)
+		GameTooltip:SetOwner(selfBtn, "ANCHOR_LEFT")
+		GameTooltip:AddLine("|cff00ccffStop Loss|r")
+		GameTooltip:AddLine("|cffffffffClick:|r Toggle Ledger Window", 0.8, 0.8, 0.8)
+		GameTooltip:AddLine("|cffffffffDrag:|r Move Minimap Button", 0.8, 0.8, 0.8)
+		GameTooltip:Show()
+	end)
+	btn:SetScript("OnLeave", function()
+		GameTooltip:Hide()
+	end)
+
+	UpdatePosition()
+	if StopLossDB.settings.showMinimapButton == false then
+		btn:Hide()
+	end
+	self.minimapBtn = btn
+end
+
+function frame:CreateLedgerWindow()
+	if StopLoss.LedgerFrame then
+		return
+	end
+
+	local f = CreateFrame("Frame", "StopLossLedgerFrame", UIParent, "BackdropTemplate")
+	f:SetSize(700, 440)
+	f:SetPoint("CENTER")
+	f:SetFrameStrata("DIALOG")
+	f:SetMovable(true)
+	f:EnableMouse(true)
+	f:RegisterForDrag("LeftButton")
+	f:SetScript("OnDragStart", f.StartMoving)
+	f:SetScript("OnDragStop", f.StopMovingOrSizing)
+	f:SetClampedToScreen(true)
+	f:Hide()
+	tinsert(UISpecialFrames, "StopLossLedgerFrame")
+
+	f:SetBackdrop({
+		bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background",
+		edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
+		tile = true,
+		tileSize = 32,
+		edgeSize = 32,
+		insets = { left = 8, right = 8, top = 8, bottom = 8 },
+	})
+	f:SetBackdropColor(0.05, 0.05, 0.08, 0.95)
+
+	local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+	title:SetPoint("TOP", f, "TOP", 0, -14)
+	title:SetText("|cff00ccffStop Loss|r — Deposit & Break-Even Ledger")
+
+	local closeBtn = CreateFrame("Button", nil, f, "UIPanelCloseButton")
+	closeBtn:SetPoint("TOPRIGHT", f, "TOPRIGHT", -6, -6)
+
+	-- 4 Tab Buttons (safe across all client builds)
+	local tabNames = { "Tracked Items", "Ignored Items", "Event Log", "Settings" }
+	local tabs = {}
+	local panels = {}
+
+	local function SelectTab(id)
+		for i = 1, #tabs do
+			if i == id then
+				tabs[i]:Disable()
+				tabs[i]:GetFontString():SetTextColor(1, 0.82, 0)
+				panels[i]:Show()
+			else
+				tabs[i]:Enable()
+				tabs[i]:GetFontString():SetTextColor(1, 1, 1)
+				panels[i]:Hide()
+			end
+		end
+		if StopLoss.RefreshLedger then
+			StopLoss.RefreshLedger()
+		end
+	end
+
+	for i, name in ipairs(tabNames) do
+		local tab = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
+		tab:SetSize(120, 24)
+		tab:SetText(name)
+		if i == 1 then
+			tab:SetPoint("TOPLEFT", f, "TOPLEFT", 18, -38)
+		else
+			tab:SetPoint("LEFT", tabs[i - 1], "RIGHT", 6, 0)
+		end
+		tab:SetScript("OnClick", function()
+			SelectTab(i)
+		end)
+		tabs[i] = tab
+
+		local panel = CreateFrame("Frame", nil, f, "BackdropTemplate")
+		panel:SetPoint("TOPLEFT", f, "TOPLEFT", 16, -66)
+		panel:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -16, 16)
+		panel:SetBackdrop({
+			bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
+			edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+			tile = true,
+			tileSize = 16,
+			edgeSize = 12,
+			insets = { left = 3, right = 3, top = 3, bottom = 3 },
+		})
+		panel:SetBackdropColor(0.08, 0.08, 0.12, 0.85)
+		panel:Hide()
+		panels[i] = panel
+	end
+
+	-- Shared helper to build a scrollable content frame inside a panel
+	local function CreateScrollArea(parent, topOffset, bottomOffset)
+		local sf = CreateFrame("ScrollFrame", nil, parent, "UIPanelScrollFrameTemplate")
+		sf:SetPoint("TOPLEFT", parent, "TOPLEFT", 6, -(topOffset or 6))
+		sf:SetPoint("BOTTOMRIGHT", parent, "BOTTOMRIGHT", -28, bottomOffset or 6)
+		local content = CreateFrame("Frame", nil, sf)
+		content:SetSize(680, 1)
+		sf:SetScrollChild(content)
+		return sf, content
+	end
+
+	-- TAB 1: Tracked Items
+	local resetAllBtn = CreateFrame("Button", nil, panels[1], "UIPanelButtonTemplate")
+	resetAllBtn:SetSize(100, 22)
+	resetAllBtn:SetPoint("TOPRIGHT", panels[1], "TOPRIGHT", -8, -6)
+	resetAllBtn:SetText("Reset All")
+	resetAllBtn:SetScript("OnClick", function()
+		PromptStopLossReset(nil, nil, nil)
+	end)
+
+	local trackedHeader = panels[1]:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+	trackedHeader:SetPoint("TOPLEFT", panels[1], "TOPLEFT", 10, -10)
+	trackedHeader:SetText("Item  |  Active  |  Lost Deposits  |  Faction Floor (5%)")
+
+	local _, trackedContent = CreateScrollArea(panels[1], 32, 6)
+	local trackedRows = {}
+
+	-- TAB 2: Ignored Items (with Drag-and-Drop Slot)
+	local dropSlot = CreateFrame("Button", nil, panels[2], "BackdropTemplate")
+	dropSlot:SetSize(360, 32)
+	dropSlot:SetPoint("TOPLEFT", panels[2], "TOPLEFT", 10, -6)
+	dropSlot:SetBackdrop({
+		bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
+		edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+		tile = true,
+		tileSize = 16,
+		edgeSize = 12,
+		insets = { left = 3, right = 3, top = 3, bottom = 3 },
+	})
+	dropSlot:SetBackdropColor(0.1, 0.1, 0.15, 0.9)
+	dropSlot:SetBackdropBorderColor(0.4, 0.7, 1, 0.8)
+
+	local dropText = dropSlot:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+	dropText:SetPoint("CENTER")
+	dropText:SetText("|cff00ccffDrop an Item Here to Ignore|r")
+
+	local function HandleDropItem()
+		local infoType, itemID, itemLink = GetCursorInfo()
+		if infoType == "item" and itemID then
+			ClearCursor()
+			if not IsItemIgnored(itemID) then
+				ToggleStopLossIgnore(itemID, itemLink)
+			end
+		end
+	end
+	dropSlot:SetScript("OnReceiveDrag", HandleDropItem)
+	dropSlot:SetScript("OnClick", HandleDropItem)
+
+	local _, ignoredContent = CreateScrollArea(panels[2], 44, 6)
+	local ignoredRows = {}
+
+	-- TAB 3: Event Log
+	local clearLogBtn = CreateFrame("Button", nil, panels[3], "UIPanelButtonTemplate")
+	clearLogBtn:SetSize(100, 22)
+	clearLogBtn:SetPoint("TOPRIGHT", panels[3], "TOPRIGHT", -8, -6)
+	clearLogBtn:SetText("Clear Log")
+	clearLogBtn:SetScript("OnClick", function()
+		StopLossDB.log = {}
+		if StopLoss.RefreshLedger then
+			StopLoss.RefreshLedger()
+		end
+	end)
+
+	local logHeader = panels[3]:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+	logHeader:SetPoint("TOPLEFT", panels[3], "TOPLEFT", 10, -10)
+	logHeader:SetText("Timestamped Event History (Newest First)")
+
+	local _, logContent = CreateScrollArea(panels[3], 32, 6)
+	local logText = logContent:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+	logText:SetPoint("TOPLEFT", logContent, "TOPLEFT", 4, -4)
+	logText:SetWidth(550)
+	logText:SetJustifyH("LEFT")
+	logText:SetSpacing(4)
+
+	-- TAB 4: Settings
+	local function CreateCheckbox(parent, yOffset, label, settingKey, onChange)
+		local cb = CreateFrame("CheckButton", nil, parent, "InterfaceOptionsCheckButtonTemplate")
+		cb:SetPoint("TOPLEFT", parent, "TOPLEFT", 16, yOffset)
+		local labelText = cb.Text or (cb:GetName() and _G[cb:GetName() .. "Text"])
+		if labelText then
+			labelText:SetText(label)
+		else
+			local fs = cb:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+			fs:SetPoint("LEFT", cb, "RIGHT", 4, 0)
+			fs:SetText(label)
+		end
+		cb:SetChecked(StopLossDB.settings[settingKey] ~= false)
+		cb:SetScript("OnClick", function(selfBtn)
+			local val = selfBtn:GetChecked() and true or false
+			StopLossDB.settings[settingKey] = val
+			if onChange then
+				onChange(val)
+			end
+		end)
+		return cb
+	end
+
+	CreateCheckbox(panels[4], -16, "Show Minimap Button", "showMinimapButton", function(val)
+		if frame.minimapBtn then
+			frame.minimapBtn:SetShown(val)
+		end
+	end)
+	CreateCheckbox(panels[4], -48, "Enable Routine Chat Notifications", "chatNotifications")
+	CreateCheckbox(panels[4], -80, "Show [VENDOR IT] Tooltip Alert", "showVendorAlert")
+	CreateCheckbox(panels[4], -112, "Show Per-Unit Floors by Default (Hold Shift to Flip)", "tooltipPerUnitDefault")
+
+	-- Rolling Event Log Cap Slider (safe manual labels across all client builds)
+	local slider = CreateFrame("Slider", "StopLossLogCapSlider", panels[4], "BackdropTemplate")
+	slider:SetPoint("TOPLEFT", panels[4], "TOPLEFT", 20, -170)
+	slider:SetSize(240, 16)
+	slider:SetOrientation("HORIZONTAL")
+	slider:SetMinMaxValues(50, 500)
+	slider:SetValueStep(25)
+	slider:SetObeyStepOnDrag(true)
+	slider:SetThumbTexture("Interface\\Buttons\\UI-SliderBar-Button-Horizontal")
+	slider:SetBackdrop({
+		bgFile = "Interface\\Buttons\\UI-SliderBar-Background",
+		edgeFile = "Interface\\Buttons\\UI-SliderBar-Border",
+		tile = true,
+		tileSize = 8,
+		edgeSize = 8,
+		insets = { left = 3, right = 3, top = 6, bottom = 6 },
+	})
+
+	local sliderTitle = panels[4]:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+	sliderTitle:SetPoint("BOTTOMLEFT", slider, "TOPLEFT", 0, 4)
+	sliderTitle:SetText(string.format("Max Event Log Entries: %d", StopLossDB.settings.maxLogEntries or 250))
+
+	local sliderLow = panels[4]:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	sliderLow:SetPoint("TOPLEFT", slider, "BOTTOMLEFT", 0, -2)
+	sliderLow:SetText("50")
+
+	local sliderHigh = panels[4]:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	sliderHigh:SetPoint("TOPRIGHT", slider, "BOTTOMRIGHT", 0, -2)
+	sliderHigh:SetText("500")
+
+	slider:SetValue(StopLossDB.settings.maxLogEntries or 250)
+	slider:SetScript("OnValueChanged", function(_, value)
+		local val = math.floor(value + 0.5)
+		StopLossDB.settings.maxLogEntries = val
+		sliderTitle:SetText(string.format("Max Event Log Entries: %d", val))
+		while StopLossDB.log and #StopLossDB.log > val do
+			table.remove(StopLossDB.log, 1)
+		end
+	end)
+
+	-- Refresh Function for All Dynamic Tabs
+	function StopLoss.RefreshLedger()
+		-- 1. Refresh Tracked Items
+		for _, r in ipairs(trackedRows) do
+			r:Hide()
+		end
+		local seenIDs = {}
+		for id in pairs(StopLossDB.lostDeposits) do
+			if (StopLossDB.lostDeposits[id] or 0) > 0 then
+				seenIDs[id] = true
+			end
+		end
+		for id, entry in pairs(StopLossDB.activeDeposits) do
+			if
+				type(entry) == "table"
+				and ((entry.faction and #entry.faction > 0) or (entry.neutral and #entry.neutral > 0))
+			then
+				seenIDs[id] = true
+			end
+		end
+
+		local sortedIDs = {}
+		for id in pairs(seenIDs) do
+			table.insert(sortedIDs, id)
+		end
+		table.sort(sortedIDs)
+
+		for idx, itemID in ipairs(sortedIDs) do
+			local row = trackedRows[idx]
+			if not row then
+				row = CreateFrame("Frame", nil, trackedContent)
+				row:SetSize(555, 24)
+				row.text = row:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+				row.text:SetPoint("LEFT", row, "LEFT", 4, 0)
+				row.text:SetWidth(415)
+				row.text:SetJustifyH("LEFT")
+
+				row.ignoreBtn = CreateFrame("Button", nil, row, "UIPanelButtonTemplate")
+				row.ignoreBtn:SetSize(60, 20)
+				row.ignoreBtn:SetPoint("RIGHT", row, "RIGHT", -4, 0)
+				row.ignoreBtn:SetText("Ignore")
+
+				row.resetBtn = CreateFrame("Button", nil, row, "UIPanelButtonTemplate")
+				row.resetBtn:SetSize(55, 20)
+				row.resetBtn:SetPoint("RIGHT", row.ignoreBtn, "LEFT", -4, 0)
+				row.resetBtn:SetText("Reset")
+
+				trackedRows[idx] = row
+			end
+
+			row:SetPoint("TOPLEFT", trackedContent, "TOPLEFT", 0, -((idx - 1) * 26))
+			local itemName, itemLink, _, _, _, _, _, _, _, _, vendorPrice = C_Item.GetItemInfo(itemID)
+			local label = itemLink or itemName or ("Item #" .. itemID)
+			local lost = StopLossDB.lostDeposits[itemID] or 0
+			local entry = StopLossDB.activeDeposits[itemID]
+			local activeCount = ((entry and entry.faction) and #entry.faction or 0)
+				+ ((entry and entry.neutral) and #entry.neutral or 0)
+			local allocLost = GetAllocatedLostDeposit(itemID, 1)
+			local floor = math.ceil(((vendorPrice or 0) + allocLost) / 0.95)
+
+			row.text:SetText(
+				string.format(
+					"%s  |  Active: %d  |  Lost: %s  |  Floor: %s",
+					label,
+					activeCount,
+					C_CurrencyInfo.GetCoinTextureString(lost),
+					C_CurrencyInfo.GetCoinTextureString(floor)
+				)
+			)
+			row.resetBtn:SetScript("OnClick", function()
+				PromptStopLossReset(itemID, label, nil)
+			end)
+			row.ignoreBtn:SetScript("OnClick", function()
+				ToggleStopLossIgnore(itemID, label)
+			end)
+			row:Show()
+		end
+		trackedContent:SetHeight(math.max(1, #sortedIDs * 26))
+
+		-- 2. Refresh Ignored Items
+		for _, r in ipairs(ignoredRows) do
+			r:Hide()
+		end
+		local ignoredIDs = {}
+		for id in pairs(StopLossDB.ignoredItems or {}) do
+			table.insert(ignoredIDs, id)
+		end
+		table.sort(ignoredIDs)
+
+		for idx, itemID in ipairs(ignoredIDs) do
+			local row = ignoredRows[idx]
+			if not row then
+				row = CreateFrame("Frame", nil, ignoredContent)
+				row:SetSize(555, 24)
+				row.text = row:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+				row.text:SetPoint("LEFT", row, "LEFT", 4, 0)
+				row.text:SetWidth(460)
+				row.text:SetJustifyH("LEFT")
+
+				row.unignoreBtn = CreateFrame("Button", nil, row, "UIPanelButtonTemplate")
+				row.unignoreBtn:SetSize(75, 20)
+				row.unignoreBtn:SetPoint("RIGHT", row, "RIGHT", -4, 0)
+				row.unignoreBtn:SetText("Unignore")
+
+				ignoredRows[idx] = row
+			end
+
+			row:SetPoint("TOPLEFT", ignoredContent, "TOPLEFT", 0, -((idx - 1) * 26))
+			local label = select(2, C_Item.GetItemInfo(itemID)) or StopLossDB.ignoredItems[itemID] or tostring(itemID)
+			row.text:SetText(label)
+			row.unignoreBtn:SetScript("OnClick", function()
+				ToggleStopLossIgnore(itemID, label)
+			end)
+			row:Show()
+		end
+		ignoredContent:SetHeight(math.max(1, #ignoredIDs * 26))
+
+		-- 3. Refresh Event Log (Newest first)
+		local lines = {}
+		if StopLossDB.log and #StopLossDB.log > 0 then
+			for i = #StopLossDB.log, 1, -1 do
+				table.insert(lines, StopLossDB.log[i])
+			end
+			logText:SetText(table.concat(lines, "\n"))
+		else
+			logText:SetText("|cff888888No events logged yet.|r")
+		end
+		logContent:SetHeight(math.max(1, logText:GetStringHeight() + 12))
+	end
+
+	SelectTab(1)
+	StopLoss.LedgerFrame = f
+end
 
 -- 6. Slash Commands for Easy Testing, Status & Item Reset (/stoploss)
 SLASH_STOPLOSS1 = "/stoploss"
@@ -825,13 +1362,23 @@ SlashCmdList["STOPLOSS"] = function(msg)
 				print("  " .. line)
 			end
 		end
+	elseif cmd == "" or cmd == "ui" or cmd == "ledger" then
+		if StopLoss.LedgerFrame then
+			if StopLoss.LedgerFrame:IsShown() then
+				StopLoss.LedgerFrame:Hide()
+			else
+				StopLoss.RefreshLedger()
+				StopLoss.LedgerFrame:Show()
+			end
+		end
 	else
 		print("|cff00ccff[Stop Loss Commands]|r")
+		print("  |cffffff00/stoploss|r - Opens or closes the Stop Loss Ledger window.")
 		print("  |cffffff00/stoploss status|r - Shows addon version, tracked item count, and Auctionator status.")
 		print("  |cffffff00/stoploss test|r - Adds a 50s test deposit loss to your Hearthstone.")
 		print("  |cffffff00/stoploss reset [Item Link]|r - Clears tracked deposits for a specific item.")
 		print("  |cffffff00/stoploss reset|r - Clears ALL saved deposit data.")
-		print("  |cffffff00/stoploss log|r - Shows the last 30 tracked deposit events.")
-		print("  |cffffff00/stoploss log clear|r - Clears the last tracked deposit event log.")
+		print("  |cffffff00/stoploss log|r - Shows the tracked deposit event log.")
+		print("  |cffffff00/stoploss log clear|r - Clears the tracked deposit event log.")
 	end
 end
