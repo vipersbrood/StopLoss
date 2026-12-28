@@ -2,7 +2,8 @@
 ## Title: Stop Loss
 ## Notes: Tracks lost deposits from failed auctions and warns before relisting below break-even (Vendor + Lost Deposits + AH Cut).
 ## Author: vipersbrood
-## Version: 0.1.2
+## Version: 0.2.0
+## IconTexture: Interface\AddOns\StopLoss\StopLoss
 ## OptionalDeps: Auctionator
 ## SavedVariables: StopLossDB
 

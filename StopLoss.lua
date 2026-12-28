@@ -922,7 +922,7 @@ function frame:CreateMinimapButton()
 
 	local icon = btn:CreateTexture(nil, "ARTWORK")
 	icon:SetSize(18, 18)
-	icon:SetTexture("Interface\\Icons\\INV_Misc_Coin_01")
+	icon:SetTexture("Interface\\AddOns\\StopLoss\\StopLoss")
 	icon:SetPoint("TOPLEFT", 7, -6)
 
 	btn:SetHighlightTexture("Interface\\Minimap\\UI-Minimap-ZoomButton-Highlight")
