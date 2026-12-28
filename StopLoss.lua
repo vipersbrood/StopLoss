@@ -105,7 +105,7 @@ local function PerformStopLossReset(itemID, itemLabel, resetBtn)
 		StopLossDB.lostDeposits[itemID] = nil
 		StopLossDB.lostUnits[itemID] = nil
 		AddStopLossLog(string.format("Reset %s", itemLabel or tostring(itemID)))
-		print(string.format("|cff00ff00[Stop Loss]|r Reset tracked deposits for %s.", itemLabel or tostring(itemID)))
+		StopLossPrint(string.format("|cff00ff00[Stop Loss]|r Reset tracked deposits for %s.", itemLabel or tostring(itemID)))
 		if resetBtn then
 			resetBtn:Hide()
 		end
@@ -114,13 +114,17 @@ local function PerformStopLossReset(itemID, itemLabel, resetBtn)
 		StopLossDB.lostDeposits = {}
 		StopLossDB.itemNames = {}
 		StopLossDB.lostUnits = {}
+		StopLossDB.processedMails = {}
+		processedCounts = StopLossDB.processedMails
 		AddStopLossLog("Reset ALL tracked data")
-		print("|cff00ff00[Stop Loss]|r All tracked deposits cleared.")
+		StopLossPrint("|cff00ff00[Stop Loss]|r All tracked deposits cleared.")
 	end
-	if StopLoss.RefreshLedger then
+
+	if StopLoss.RefreshLedger and StopLoss.LedgerFrame and StopLoss.LedgerFrame:IsShown() then
 		StopLoss.RefreshLedger()
 	end
 end
+
 
 -- Confirmation Pop-Up for Resetting Single Items or All Data
 StaticPopupDialogs["STOPLOSS_CONFIRM_RESET"] = {
@@ -227,7 +231,7 @@ local function RecordActiveDeposit(itemLocation, deposit, quantity)
 		local qtyLabel = (qty > 1) and string.format("%s x%d", itemName or tostring(itemID), qty)
 			or (itemName or tostring(itemID))
 		AddStopLossLog(string.format("Posted %s (%s) — %s deposit", qtyLabel, label, coinStr))
-		print(string.format("|cff00ccff[Stop Loss]|r Tracked %s active deposit (%s) for %s.", coinStr, label, qtyLabel))
+		StopLossPrint(string.format("|cff00ccff[Stop Loss]|r Tracked %s active deposit (%s) for %s.", coinStr, label, qtyLabel))
 	end
 end
 
@@ -253,7 +257,7 @@ local function GetAllocatedLostDeposit(itemID, stackQty)
 	local lostUnits = (StopLossDB.lostUnits and StopLossDB.lostUnits[itemID]) or 0
 	local qty = (stackQty and stackQty > 0) and stackQty or 1
 	if lostUnits > qty then
-		return math.ceil(totalLost * (qty / lostUnits))
+		return math.max(1, math.ceil(totalLost * (qty / lostUnits)))
 	end
 	return totalLost
 end
@@ -538,7 +542,7 @@ local function OnInboxMailTaken(index)
 	if not index then
 		return
 	end
-	local _, _, sender, subject, money, _, daysLeft = GetInboxHeaderInfo(index)
+	local _, _, sender, subject, money, _ = GetInboxHeaderInfo(index)
 	if sender and sender:find("Auction House") then
 		local _, itemName = GetInboxInvoiceInfo(index)
 		local itemLink = GetInboxItemLink(index, 1)
@@ -651,8 +655,12 @@ function frame:ScanMailboxForAuctions()
 								local entry = NormalizeQueueEntry(queue, 1)
 								hadActive = true
 								if entry.qty > remainingToConsume then
-									local deducted = math.floor(entry.deposit * (remainingToConsume / entry.qty))
-									entry.deposit = math.max(0, entry.deposit - deducted)
+									local origDeposit = entry.deposit
+									local deducted = math.floor(origDeposit * (remainingToConsume / entry.qty))
+									entry.deposit = math.max(0, origDeposit - deducted)
+									if origDeposit > 0 and entry.deposit == 0 then
+										entry.deposit = 1
+									end
 									entry.qty = entry.qty - remainingToConsume
 									remainingToConsume = 0
 								else
@@ -772,7 +780,7 @@ local function GetHoveredStackCount(tooltip)
 	return 1
 end
 
--- 5. Add Break-Even Floor & Lost Deposits to Item Tooltips
+-- 5. Add Break-Even Floor, Per-Unit Toggle & [VENDOR IT] Alert to Item Tooltips
 function frame:SetupTooltipHook()
 	if TooltipDataProcessor and Enum and Enum.TooltipDataType then
 		TooltipDataProcessor.AddTooltipPostCall(Enum.TooltipDataType.Item, function(tooltip, data)
@@ -792,24 +800,36 @@ function frame:SetupTooltipHook()
 
 			if lost > 0 or totalActive > 0 then
 				local stackCount = GetHoveredStackCount(tooltip)
-				local allocatedLost = GetAllocatedLostDeposit(itemID, stackCount)
+				local perUnitDefault = StopLossDB.settings and StopLossDB.settings.tooltipPerUnitDefault == true
+				local showPerUnit = (stackCount > 1) and (perUnitDefault ~= IsShiftKeyDown())
+				local displayQty = showPerUnit and 1 or stackCount
+
+				local allocatedLost = GetAllocatedLostDeposit(itemID, displayQty)
 				local vendorPrice = select(11, C_Item.GetItemInfo(itemID)) or 0
-				local totalVendor = vendorPrice * stackCount
+				local totalVendor = vendorPrice * displayQty
 				local factionBreakEven = math.ceil((totalVendor + allocatedLost) / 0.95)
 				local neutralBreakEven = math.ceil((totalVendor + allocatedLost) / 0.85)
 
 				tooltip:AddLine(" ")
 				if stackCount > 1 then
-					tooltip:AddLine(string.format("|cff00ccffStop Loss Tracker (Stack of %d):|r", stackCount))
+					if showPerUnit then
+						tooltip:AddLine(
+							string.format("|cff00ccffStop Loss Tracker (Per Unit, %d in stack):|r", stackCount)
+						)
+					else
+						tooltip:AddLine(string.format("|cff00ccffStop Loss Tracker (Stack of %d):|r", stackCount))
+					end
 				else
 					tooltip:AddLine("|cff00ccffStop Loss Tracker:|r")
 				end
+
 				if factionCount > 0 then
 					tooltip:AddDoubleLine("Active Faction Listings:", tostring(factionCount), 0.8, 0.8, 0.8, 1, 1, 1)
 				end
 				if neutralCount > 0 then
 					tooltip:AddDoubleLine("Active Neutral Listings:", tostring(neutralCount), 0.8, 0.8, 0.8, 1, 1, 1)
 				end
+
 				if lost > 0 then
 					tooltip:AddDoubleLine(
 						"Lost Deposits:",
@@ -841,11 +861,40 @@ function frame:SetupTooltipHook()
 						0.65,
 						0
 					)
+
+					-- Optional [VENDOR IT] alert when enabled in Settings
+					local showVendorAlert = not StopLossDB.settings or StopLossDB.settings.showVendorAlert ~= false
+					if showVendorAlert and vendorPrice > 0 then
+						local unitFloor = math.ceil((vendorPrice + GetAllocatedLostDeposit(itemID, 1)) / 0.95)
+						local marketUnitPrice = nil
+						local auctionator = _G["Auctionator"]
+						if auctionator and auctionator.API and auctionator.API.v1 and auctionator.API.v1.GetAuctionPriceByItemID then
+							marketUnitPrice = auctionator.API.v1.GetAuctionPriceByItemID(addonName, itemID)
+						end
+						if marketUnitPrice and marketUnitPrice > 0 and marketUnitPrice < unitFloor then
+							tooltip:AddLine(
+								string.format(
+									"|cffff3333[VENDOR IT]|r Market (%s) < Floor (%s)",
+									C_CurrencyInfo.GetCoinTextureString(marketUnitPrice),
+									C_CurrencyInfo.GetCoinTextureString(unitFloor)
+								)
+							)
+						elseif not marketUnitPrice and GetAllocatedLostDeposit(itemID, 1) >= (vendorPrice * 2) then
+							tooltip:AddLine("|cffff3333[VENDOR IT]|r Lost deposits exceed 2x vendor value")
+						end
+					end
+				end
+
+				if stackCount > 1 then
+					local hint = showPerUnit and "|cff888888(Hold Shift for Stack Floor)|r"
+						or "|cff888888(Hold Shift for Per-Unit Floor)|r"
+					tooltip:AddLine(hint)
 				end
 			end
 		end)
 	end
 end
+
 -- 5b. Minimap Button & 4-Tab Graphical Ledger Window
 function frame:CreateMinimapButton()
 	if self.minimapBtn then
