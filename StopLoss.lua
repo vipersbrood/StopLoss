@@ -190,7 +190,7 @@ frame:SetScript("OnEvent", function(self, event, arg1)
 			showMinimapButton = true,
 			chatNotifications = true,
 			showVendorAlert = true,
-			tooltipPerUnitDefault = false,
+			tooltipPerUnitDefault = true,
 			maxLogEntries = 250,
 			minimapAngle = 220,
 		}
@@ -800,10 +800,9 @@ function frame:SetupTooltipHook()
 
 			if lost > 0 or totalActive > 0 then
 				local stackCount = GetHoveredStackCount(tooltip)
-				local perUnitDefault = StopLossDB.settings and StopLossDB.settings.tooltipPerUnitDefault == true
+				local perUnitDefault = StopLossDB.settings and StopLossDB.settings.tooltipPerUnitDefault ~= false
 				local showPerUnit = (stackCount > 1) and (perUnitDefault ~= IsShiftKeyDown())
 				local displayQty = showPerUnit and 1 or stackCount
-
 				local allocatedLost = GetAllocatedLostDeposit(itemID, displayQty)
 				local vendorPrice = select(11, C_Item.GetItemInfo(itemID)) or 0
 				local totalVendor = vendorPrice * displayQty
