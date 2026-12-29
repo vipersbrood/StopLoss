@@ -17,9 +17,9 @@
 ### Remaining for v0.2.0
 - [x] **1c Low-Deposit Ammo Rounding Fix:** Prevent partial commodity/ammo sales (e.g., `1c` deposits on stacks of 1,000 bullets/arrows) and per-unit deposit allocations from rounding positive deposits down to `0c` before the final unit sells or expires.
 - [x] **Custom Minimap Button Artwork:** Replace the temporary `INV_Misc_Coin_01` texture with the custom **Stop Loss** icon asset (`.tga` / `.blp`).
-- [ ] **`[VENDOR IT]` Tooltip Alert:** Display a `[VENDOR IT]` warning line on item tooltips when `showVendorAlert` is enabled (default on) and vendoring yields more gold than the net AH return after lost deposits and fees.
-- [ ] **`Shift` Per-Unit Tooltip Toggle:** Wire `tooltipPerUnitDefault` and `IsShiftKeyDown()` into `SetupTooltipHook()` so hovering over a stack dynamically flips between **Stack Floor** and **Per-Unit Floor**.
-- [ ] **Final `v0.2.0` Release Prep:** Bump `Version: 0.2.0` in `StopLoss.toc`, update `README.md`, and run a full end-to-end test pass before tagging the release.
+- [x] **`[VENDOR IT]` Tooltip Alert:** Display a `[VENDOR IT]` warning line on item tooltips when `showVendorAlert` is enabled (default on) and vendoring yields more gold than the net AH return after lost deposits and fees.
+- [x] **`Shift` Per-Unit Tooltip Toggle:** Wire `tooltipPerUnitDefault` and `IsShiftKeyDown()` into `SetupTooltipHook()` so hovering over a stack dynamically flips between **Stack Floor** and **Per-Unit Floor**.
+- [x] **Final `v0.2.0` Release Prep:** Bump `Version: 0.2.0` in `StopLoss.toc`, update `README.md`, and run a full end-to-end test pass before tagging the release.
 
 ---
 
