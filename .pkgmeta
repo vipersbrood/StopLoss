@@ -1,6 +1,12 @@
 package-as: StopLoss
 
+manual-changelog:
+  filename: CHANGELOG.md
+  markup-type: markdown
+
 ignore:
-  - .github
-  - .gitignore
   - README.md
+  - CHANGELOG.md
+  - ROADMAP.md
+  - .gitignore
+  - .pkgmeta

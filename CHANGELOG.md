@@ -2,7 +2,7 @@
 
 All notable changes to **Stop Loss** will be documented in this file.
 
-## [Unreleased] — v0.2.0
+## v0.2.0 - 2026-12-28
 
 ### Added
 * **4-Tab Graphical Ledger Window (`/stoploss`):** Added a draggable, `Escape`-closable UI window (`StopLossLedgerFrame`) with tooltip-sized fonts (`GameFontNormal` / `GameFontHighlight`):
