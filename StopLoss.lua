@@ -4,6 +4,27 @@ local frame = CreateFrame("Frame")
 frame:RegisterEvent("ADDON_LOADED")
 frame:RegisterEvent("MAIL_INBOX_UPDATE")
 frame:RegisterEvent("AUCTION_HOUSE_SHOW")
+frame:RegisterEvent("GET_ITEM_INFO_RECEIVED")
+
+local pendingItemNames = {}
+
+-- Helper to safely cache real item names (ignoring nil or "Item: <id>" placeholders)
+local function CacheItemName(itemID, rawName)
+	if not itemID or not StopLossDB or not StopLossDB.itemNames then
+		return nil
+	end
+	local name = rawName or C_Item.GetItemNameByID(itemID)
+	if name and name ~= "" and not name:match("^Item:%s*%d+$") then
+		StopLossDB.itemNames[name] = itemID
+		pendingItemNames[itemID] = nil
+		return name
+	end
+	pendingItemNames[itemID] = true
+	if C_Item.RequestLoadItemDataByID then
+		C_Item.RequestLoadItemDataByID(itemID)
+	end
+	return nil
+end
 
 local bypassWarning = false
 local pendingPostButton = nil
@@ -176,7 +197,7 @@ end
 -- Initialize SavedVariables & Events
 frame:SetScript("OnEvent", function(self, event, arg1)
 	if event == "ADDON_LOADED" and arg1 == addonName then
-		StopLossDB = StopLossDB or {}
+		_G["StopLossDB"] = _G["StopLossDB"] or {}
 		StopLossDB.activeDeposits = StopLossDB.activeDeposits or {}
 		StopLossDB.lostDeposits = StopLossDB.lostDeposits or {}
 		StopLossDB.lostUnits = StopLossDB.lostUnits or {}
@@ -199,6 +220,12 @@ frame:SetScript("OnEvent", function(self, event, arg1)
 				StopLossDB.settings[k] = v
 			end
 		end
+				for id in pairs(StopLossDB.activeDeposits) do
+			CacheItemName(id)
+		end
+		for id in pairs(StopLossDB.lostDeposits) do
+			CacheItemName(id)
+		end
 		self:SetupAuctionHooks()
 		self:SetupTooltipHook()
 		self:CreateMinimapButton()
@@ -208,6 +235,13 @@ frame:SetScript("OnEvent", function(self, event, arg1)
 		self:ScanMailboxForAuctions()
 	elseif event == "AUCTION_HOUSE_SHOW" then
 		self:HookSellFrames()
+	elseif event == "GET_ITEM_INFO_RECEIVED" and arg1 then
+		if pendingItemNames[arg1] then
+			CacheItemName(arg1)
+			if StopLoss.RefreshLedger and StopLoss.LedgerFrame and StopLoss.LedgerFrame:IsShown() then
+				StopLoss.RefreshLedger()
+			end
+		end
 	end
 end)
 
@@ -217,19 +251,17 @@ local function RecordActiveDeposit(itemLocation, deposit, quantity)
 	if IsItemIgnored(itemID) then
 		return
 	end
-	local itemName = C_Item.GetItemName(itemLocation)
+	local rawName = C_Item.GetItemName(itemLocation)
+	local cachedName = CacheItemName(itemID, rawName)
 	local qty = (quantity and quantity > 0) and quantity or 1
 	if itemID and deposit and deposit > 0 then
 		local ahType = GetAuctionHouseType()
 		local queues = EnsureItemQueues(itemID)
 		table.insert(queues[ahType], { deposit = deposit, qty = qty })
-		if itemName then
-			StopLossDB.itemNames[itemName] = itemID
-		end
 		local label = (ahType == "neutral") and "Neutral AH" or "Faction AH"
 		local coinStr = C_CurrencyInfo.GetCoinTextureString(deposit)
-		local qtyLabel = (qty > 1) and string.format("%s x%d", itemName or tostring(itemID), qty)
-			or (itemName or tostring(itemID))
+		local displayName = cachedName or tostring(itemID)
+		local qtyLabel = (qty > 1) and string.format("%s x%d", displayName, qty) or displayName
 		AddStopLossLog(string.format("Posted %s (%s) — %s deposit", qtyLabel, label, coinStr))
 		StopLossPrint(string.format("|cff00ccff[Stop Loss]|r Tracked %s active deposit (%s) for %s.", coinStr, label, qtyLabel))
 	end
@@ -601,6 +633,7 @@ function frame:ScanMailboxForAuctions()
 				if seenThisScan[mailKey] > alreadyProcessed then
 					-- Guard 1: Expired/Canceled auction (skip ignored items)
 					if itemID and not invoiceType and not IsItemIgnored(itemID) then
+						CacheItemName(itemID)
 						local queues = EnsureItemQueues(itemID)
 						local queue = queues[ahType]
 						if queue and #queue > 0 then
@@ -645,6 +678,7 @@ function frame:ScanMailboxForAuctions()
 						end
 
 						if soldID and not IsItemIgnored(soldID) then
+							CacheItemName(soldID, cleanName)
 							processedCounts[mailKey] = alreadyProcessed + 1
 							local queues = EnsureItemQueues(soldID)
 							local queue = queues[ahType]
@@ -867,9 +901,17 @@ function frame:SetupTooltipHook()
 						local unitFloor = math.ceil((vendorPrice + GetAllocatedLostDeposit(itemID, 1)) / 0.95)
 						local marketUnitPrice = nil
 						local auctionator = _G["Auctionator"]
-						if auctionator and auctionator.API and auctionator.API.v1 and auctionator.API.v1.GetAuctionPriceByItemID then
-							marketUnitPrice = auctionator.API.v1.GetAuctionPriceByItemID(addonName, itemID)
+						if auctionator and auctionator.API and auctionator.API.v1 then
+							local itemLink = (tooltip.GetItem and select(2, tooltip:GetItem()))
+								or (data and data.guid and C_Item.GetItemLinkByGUID(data.guid))
+							if itemLink and auctionator.API.v1.GetAuctionPriceByItemLink then
+								marketUnitPrice = auctionator.API.v1.GetAuctionPriceByItemLink(addonName, itemLink)
+							end
+							if not marketUnitPrice and auctionator.API.v1.GetAuctionPriceByItemID then
+								marketUnitPrice = auctionator.API.v1.GetAuctionPriceByItemID(addonName, itemID)
+							end
 						end
+
 						if marketUnitPrice and marketUnitPrice > 0 and marketUnitPrice < unitFloor then
 							tooltip:AddLine(
 								string.format(

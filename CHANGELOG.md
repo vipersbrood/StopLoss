@@ -2,6 +2,15 @@
 
 All notable changes to **Stop Loss** will be documented in this file.
 
+## v0.2.1 - 2027-01-01
+
+### Fixed
+* **Random-Suffix Auctionator Price Lookups:** Updated tooltip market price checks to query `GetAuctionPriceByItemLink` using the hovered item's full `itemLink` first (falling back to `GetAuctionPriceByItemID` only if no link-specific price exists), preventing false `[VENDOR IT]` warnings on high-value random-enchantment suffixes.
+* **Uncached Item Name Resolution (`Item: <id>`):** Added `CacheItemName()` with `C_Item.RequestLoadItemDataByID()` pre-fetching and a `GET_ITEM_INFO_RECEIVED` listener to filter out uncached `"Item: <id>"` placeholders, preload tracked item names on login, and backfill `StopLossDB.itemNames` during mailbox scans so sold invoices reconcile reliably on fresh sessions.
+* **SavedVariables Global Initialization:** Initialized `_G["StopLossDB"]` explicitly in `ADDON_LOADED` to eliminate implicit global linter warnings.
+
+---
+
 ## v0.2.0 - 2026-12-28
 
 ### Added
