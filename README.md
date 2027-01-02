@@ -22,10 +22,11 @@ It quietly keeps track of every deposit you lose when auctions expire or get can
 * `/stoploss test` — Add a 50s test deposit loss to your Hearthstone so you can preview how tooltips look.
 
 ## What's Coming Next
-* **v0.2.1 – v0.2.2:** Tooltip price comparisons showing how far above or below your break-even floor the current market is, Ledger search/sorting/filters, in-session stats, and fallback price support for **TSM** and **CraftProfit Forever** alongside **Auctionator**.
+* **v0.2.2:** Tooltip price comparisons showing how far above or below your break-even floor the current market is, Ledger search/sorting/filters, in-session stats, and fallback price support for **TSM** and **CraftProfit Forever** alongside **Auctionator**.
 * **v0.3.0:** Account-wide vs. per-character tracking profiles (with selective profile import/export for sharing ignore lists across alts) and lifetime stats tracking how much gold you've saved by vendoring `[VENDOR IT]` items.
 * **v0.4.0 (Exploratory):** One-click auto-marking for vendor items and potential **WoW Retail** support.
 
 ## Found a Bug?
-If you run into any issues or odd behavior, please report it on [StopLoss GitHub Issues](https://github.com) and include any Lua errors you caught with **BugSack** or `/console scriptErrors 1`.
+
+If you run into any issues or odd behavior, please report it on [StopLoss GitHub Issues](https://github.com/vipersbrood/StopLoss/issues) and include any Lua errors you caught with **BugSack** or `/console scriptErrors 1`.
 
